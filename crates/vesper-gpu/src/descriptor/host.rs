@@ -3583,6 +3583,71 @@ impl HostHeap {
         }
     }
 
+    /// Makes null the slots (not the dynamic ones, which lists hold until
+    /// they are reset) that view one of the host buffers `dead`, and gives
+    /// the range of title memory each viewed. The slot stays made from its
+    /// record: asked again, it reads nothing until [`HostHeap::remake_over`].
+    pub(crate) fn null_dead(&self, dead: &std::collections::HashSet<usize>) -> Vec<(u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut nulled = Vec::new();
+        for index in 0..self.count.min(self.kept_raw.len() as u32) {
+            let raw = self.kept_raw[index as usize].load(Acquire);
+            if raw == 0 || !dead.contains(&raw) || self.is_dynamic_slot(index) {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            if self.kept_raw[index as usize].load(Acquire) != raw {
+                continue;
+            }
+            let key = self.made.get(index).unwrap_or(0);
+            let view = view_at(key as u32, (key >> 32) as u32);
+            match &view {
+                Some(view) => self.put_null_for(index, view),
+                None => self.put_null_view(index),
+            }
+            self.clear_twin(index);
+            self.keep(index, None);
+            if let Some((address, len)) = view.as_ref().and_then(buffer_range).filter(|&(_, len)| len > 0) {
+                nulled.push((address, address + len));
+            }
+        }
+        nulled
+    }
+
+    /// Makes again, when next asked for, the slots that read nothing though
+    /// made from a buffer view of one of `ranges` of title memory (made null
+    /// by [`HostHeap::null_dead`], or refused a window then). Gives how many.
+    pub(crate) fn remake_over(&self, ranges: &[(u64, u64)]) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut made = 0;
+        for index in 0..self.count.min(self.kept_raw.len() as u32) {
+            if self.kept_raw[index as usize].load(Acquire) != 0 || self.is_dynamic_slot(index) {
+                continue;
+            }
+            let key = self.made.get(index).unwrap_or(0);
+            if key == 0 {
+                continue;
+            }
+            let Some(view) = view_at(key as u32, (key >> 32) as u32).filter(View::is_buffer) else {
+                continue;
+            };
+            let Some((address, len)) = buffer_range(&view) else {
+                continue;
+            };
+            if !ranges.iter().any(|&(start, end)| address < end && start < address + len) {
+                continue;
+            }
+            let _made = self.made.lock(index);
+            if self.made.get(index) != Some(key) || self.kept_raw[index as usize].load(Acquire) != 0 {
+                continue;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            made += 1;
+        }
+        made
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -4591,11 +4656,11 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = crate::shadow::find_for_slot(base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = crate::shadow::find_for_slot(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
@@ -8131,5 +8196,34 @@ mod track3_descriptor_tests {
         bump_list_views_gen();
         let after = LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire);
         assert!(after > before);
+    }
+}
+
+#[cfg(test)]
+mod dead_slot_tests {
+    use super::*;
+
+    /// The slots that view a dead window's buffer let go of it and read
+    /// nothing; the others keep theirs.
+    #[test]
+    fn slots_of_a_dead_buffer_let_go_of_it() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let (dead, _) = host.upload_buffer(1 << 16).expect("a buffer");
+        let (live, _) = host.upload_buffer(1 << 16).expect("a buffer");
+        heap.keep(1, Some(dead.clone()));
+        heap.keep(2, Some(live.clone()));
+        heap.keep(3, Some(dead.clone()));
+        let set: std::collections::HashSet<usize> = [dead.as_raw() as usize].into_iter().collect();
+        assert!(heap.null_dead(&set).is_empty(), "no view records: no ranges");
+        assert!(heap.kept_in(1).is_none() && heap.kept_in(3).is_none());
+        assert!(heap.kept_in(2).is_some_and(|k| k == live));
+        // Not one asked for again (no view was there to tell its range).
+        assert!(heap.null_dead(&set).is_empty());
     }
 }

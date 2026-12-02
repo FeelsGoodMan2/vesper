@@ -817,6 +817,10 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(u64, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(u64, u64), RootSlot>,
+    /// [`crate::shadow::outgrown`] when the two above were last looked at:
+    /// a window cut where its mapped memory ended does not hold what the
+    /// title mapped past it since, so the slots are made again then.
+    root_slots_outgrown: u64,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::with_listed`]
@@ -1540,7 +1544,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = crate::shadow::find_root(address)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2904,6 +2908,7 @@ impl State {
         writes: bool,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        self.root_slots_fresh();
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             std::env::var("VESPER_ROOT_UAV_MB")
@@ -2912,7 +2917,7 @@ impl State {
                 .map_or(u64::MAX, |mb| mb << 20)
         });
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::shadow::find_root(a)?;
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -2950,6 +2955,15 @@ impl State {
             return false;
         };
         let key = (heap.id, address.unwrap_or(0));
+        // A slot whose window ends before the address's mapped stretch does
+        // is made again (its dynamic slot is given back with the list's).
+        if let Some(a) = address
+            && let Some((_, Some(s))) = self.root_uav_slots.get(&key)
+            && !crate::shadow::tail_reaches(s, a)
+        {
+            crate::shadow::tail_short_by_list();
+            self.root_uav_slots.remove(&key);
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -2984,6 +2998,18 @@ impl State {
         true
     }
 
+    /// Forgets the root views' slots of this list if a mapped stretch has
+    /// outgrown a window cut at its end since they were made
+    /// ([`crate::shadow::outgrown`]): the next bind finds the longer window.
+    fn root_slots_fresh(&mut self) {
+        let outgrown = crate::shadow::outgrown();
+        if outgrown != self.root_slots_outgrown {
+            self.root_slots_outgrown = outgrown;
+            self.root_srv_slots.clear();
+            self.root_uav_slots.clear();
+        }
+    }
+
     /// Binds a root SRV as a one-view table
     /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
     /// title buffer's host copy from `address` to the copy's end, or a null
@@ -3012,10 +3038,20 @@ impl State {
             heap.id,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
+        self.root_slots_fresh();
+        // A slot whose window ends before the address's mapped stretch does
+        // is made again (its dynamic slot is given back with the list's).
+        if let Some(a) = address
+            && let Some((_, Some(s))) = self.root_srv_slots.get(&key)
+            && !crate::shadow::tail_reaches(s, a)
+        {
+            crate::shadow::tail_short_by_list();
+            self.root_srv_slots.remove(&key);
+        }
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };

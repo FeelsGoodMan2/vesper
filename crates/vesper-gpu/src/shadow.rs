@@ -3923,6 +3923,199 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Whether windows over title memory the title let go are let go too
+/// (`VESPER_DEAD_WINDOWS=1`; off unless set, as before). A descriptor slot
+/// keeps the buffer it views until the title writes the slot again, and a
+/// title leaves slots of released memory as they are: 550 to 1,270 windows,
+/// 1.0 to 3.1 GB of the PC's memory, stood over title memory no longer
+/// committed in a 19-minute run, which [`let_go_idle`] could never let go.
+/// With this on, [`dead_window_sweep`] makes those slots null (the console's
+/// would fault there) and lets the windows go, and a slot's ask over such
+/// memory makes no window ([`find_for_slot`]); a slot made null so is made
+/// again once its memory is committed again.
+fn dead_windows() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VESPER_DEAD_WINDOWS").is_some_and(|v| v == "1"))
+    }
+}
+
+thread_local!(static SLOT_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// The asks over dead memory refused or made null so far, (start, end):
+/// a refused one is refused again without the walk, and the sweep looks
+/// for the ones whose memory came back.
+static DEAD_ASKS: Mutex<std::collections::BTreeSet<(u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// The most asks [`DEAD_ASKS`] keeps; past it, asks are not refused.
+const DEAD_ASKS_MOST: usize = 1 << 16;
+
+/// Windows found over dead memory by the last sweep: one found so again is
+/// let go (dead for two sweeps, five seconds apart at least).
+static DEAD_SEEN: Mutex<std::collections::BTreeSet<(u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Since the start: windows let go as their memory was dead, their bytes,
+/// slots made null for it, slots made again as their memory came back,
+/// and asks refused.
+pub(crate) static DEAD_GONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether no page of `[start, end)` is committed: the quick look first
+/// (`crate::texture::mapped_bytes`), then the memory's state, region by
+/// region (a page the quick look missed, or one it could not read).
+fn none_committed(start: u64, end: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if end <= start || crate::texture::mapped_bytes(start as *const u8, (end - start) as usize) != 0 {
+        return false;
+    }
+    let (mut at, end) = (start as usize, end as usize);
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 || info.State == MEM_COMMIT {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// Whether the first or the last page of `[start, end)` is committed (the
+/// cheap look that tells most live memory from dead).
+fn ends_committed(start: u64, end: u64) -> bool {
+    crate::texture::committed(start as *const u8, 1) || crate::texture::committed((end - 1) as *const u8, 1)
+}
+
+/// Whether a slot's ask of `[address, end)` is over dead memory: refused.
+fn dead_ask(address: u64, end: u64) -> bool {
+    if end <= address || ends_committed(address, end) {
+        return false;
+    }
+    if DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(address, end)) {
+        DEAD_GONE[4].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if !none_committed(address, end) {
+        return false;
+    }
+    let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if asks.len() >= DEAD_ASKS_MOST {
+        return false;
+    }
+    asks.insert((address, end));
+    DEAD_GONE[4].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Starts [`dead_window_sweep`] every five seconds on a thread of its own
+/// (once; with [`dead_windows`] on).
+fn start_dead_sweep() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !dead_windows() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("vesper-dead-windows".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                dead_window_sweep();
+            }
+        });
+    });
+}
+
+/// Lets go of the windows over title memory the title let go
+/// ([`dead_windows`]): a window no list holds, with no committed page in
+/// two sweeps running from its lowest ask to its highest (to its end, if a
+/// root view asked for it: a list that may still read through a root view
+/// holds the window, so none does when it goes),
+/// has the slots that view it made null and goes when nothing else holds
+/// its buffer, as [`let_go_idle`] lets idle ones go. Slots made null so,
+/// and slots refused a window, are made again once a page of their memory
+/// is committed again. Gives the windows found dead, the slots made null
+/// and the windows let go.
+pub(crate) fn dead_window_sweep() -> [u64; 3] {
+    use windows::core::Interface;
+    let candidates: Vec<((u64, u64), u64, u64)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, s)| s.place.is_none() && Arc::strong_count(s) == 1)
+            .map(|(&key, s)| {
+                let (low, high) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
+                // A root view (an ask without a length) reads on from its
+                // address to the window's end.
+                let high = if s.unsized_asks.load(Ordering::Relaxed) > 0 { s.start + s.len } else { high };
+                if low < high { (key, low, high) } else { (key, s.start, s.start + s.len) }
+            })
+            .collect()
+    };
+    let dead: Vec<(u64, u64)> = candidates.into_iter().filter(|&(_, low, high)| none_committed(low, high)).map(|c| c.0).collect();
+    let due: Vec<(u64, u64)> = {
+        let mut seen = DEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let due = dead.iter().copied().filter(|key| seen.contains(key)).collect();
+        *seen = dead.iter().copied().collect();
+        due
+    };
+    // The slots that view them read nothing from now on.
+    let buffers: std::collections::HashSet<usize> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        due.iter().filter_map(|key| map.get(key)).map(|s| s.buffer.as_raw() as usize).collect()
+    };
+    let nulled = if buffers.is_empty() { Vec::new() } else { crate::descriptor::null_dead_slots(&buffers) };
+    DEAD_GONE[2].fetch_add(nulled.len() as u64, Ordering::Relaxed);
+    {
+        let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        for &range in &nulled {
+            if asks.len() < DEAD_ASKS_MOST {
+                asks.insert(range);
+            }
+        }
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let free: Vec<(u64, u64)> = due
+            .iter()
+            .copied()
+            .filter(|key| map.get(key).is_some_and(|s| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1))
+            .collect();
+        free.iter().filter_map(|key| map.remove(key)).collect()
+    };
+    let went = gone.len() as u64;
+    if went > 0 {
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        crate::descriptor::host::bump_list_views_gen();
+    }
+    for shadow in gone {
+        DEAD_GONE[0].fetch_add(1, Ordering::Relaxed);
+        DEAD_GONE[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::host::retire(shadow);
+    }
+    // Memory that came back: its slots are made again.
+    let back: Vec<(u64, u64)> = {
+        let asks: Vec<(u64, u64)> = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+        asks.into_iter().filter(|&(start, end)| ends_committed(start, end)).collect()
+    };
+    if !back.is_empty() {
+        {
+            let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+            for range in &back {
+                asks.remove(range);
+            }
+        }
+        DEAD_GONE[3].fetch_add(crate::descriptor::remake_slots_over(&back), Ordering::Relaxed);
+    }
+    [dead.len() as u64, nulled.len() as u64, went]
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
@@ -3982,6 +4175,7 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    start_dead_sweep();
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = u64::MAX;
@@ -7079,6 +7273,79 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// As [`find`], for the buffer view of a descriptor slot: with
+/// [`dead_windows`] on, an ask over title memory of which no page is
+/// committed any more makes no window ([`dead_ask`]); the slot then reads
+/// nothing, as the console's would fault.
+pub(crate) fn find_for_slot(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let was = SLOT_ASK.with(|s| s.replace(true));
+    let found = find(address, len);
+    SLOT_ASK.with(|s| s.set(was));
+    found
+}
+
+/// Whether `shadow` holds what a root view at `address` reads: from the
+/// ask to where its mapped stretch ends ([`mapped_tail_now`]). Always so
+/// with windows not cut where the mapped memory ends, or with no stretch
+/// holding the ask.
+pub(crate) fn tail_reaches(shadow: &Shadow, address: u64) -> bool {
+    if !(tails() && tail_mapped()) {
+        return true;
+    }
+    match mapped_tail_now(address, address + 1) {
+        Some((_, stretch_end, _)) => shadow.start <= address && shadow.start + shadow.len >= stretch_end,
+        None => true,
+    }
+}
+
+/// Since the start, root views handed a window that ended before their
+/// mapped stretch did: [0] by the first lookup, [1] still so after looking
+/// again past what the threads remember, [2] by a list's own slot cache.
+pub(crate) static TAIL_SHORT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// As [`find`] for a root view (an ask without a length): a window that
+/// ends before the ask's mapped stretch does is looked up again, past what
+/// the threads remember ([`TAIL_SHORT`]).
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    let first = find(address, 1)?;
+    if tail_reaches(&first, address) {
+        return Some(first);
+    }
+    let said = TAIL_SHORT[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let stretch_end = mapped_tail_now(address, address + 1).map_or(0, |(_, end, _)| end);
+    if said <= 16 || said.is_power_of_two() {
+        tracing::warn!(
+            address = format_args!("{:#x}", address),
+            start = format_args!("{:#x}", first.start),
+            len = format_args!("{:#x}", first.len),
+            stretch_end = format_args!("{:#x}", stretch_end),
+            "a root view's window ends before its mapped memory does: looking again"
+        );
+    }
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    let second = find(address, 1)?;
+    if !tail_reaches(&second, address) {
+        let said = TAIL_SHORT[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if said <= 16 || said.is_power_of_two() {
+            let stretch_end = mapped_tail_now(address, address + 1).map_or(0, |(_, end, _)| end);
+            tracing::error!(
+                address = format_args!("{:#x}", address),
+                start = format_args!("{:#x}", second.start),
+                len = format_args!("{:#x}", second.len),
+                stretch_end = format_args!("{:#x}", stretch_end),
+                "a root view's window still ends before its mapped memory does"
+            );
+        }
+    }
+    Some(second)
+}
+
+/// A list's slot cache held a root view's window that ended before its
+/// mapped stretch did ([`TAIL_SHORT`] [2]).
+pub(crate) fn tail_short_by_list() {
+    TAIL_SHORT[2].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Runs read-only closure `f` against the shadow covering `[address, address + size)`.
 #[allow(dead_code)]
 pub(crate) fn with_found<R>(address: u64, size: u64, f: impl FnOnce(&Shadow) -> R) -> Option<R> {
@@ -7256,11 +7523,26 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     let cur_loose = LOOSE_CHANGED.load(Ordering::Acquire);
                     let lg = if cur_loose == loose_gen { loose_gen } else { cur_loose };
                     let (w_start, w_len) = window_of(address, end, if unsized_ask { WINDOW } else { window() });
-                    let (safe_lo, safe_hi) = if scanned < 64 {
+                    let (safe_lo, mut safe_hi) = if scanned < 64 {
                         (clamp_lo.max(w_start), next_start.min(w_start.saturating_add(w_len)))
                     } else {
                         (u64::MAX, 0)
                     };
+                    // A window cut where its mapped stretch ends
+                    // ([`tail_mapped`]) reaches to the next megabyte, and
+                    // another stretch may begin in between: an ask there
+                    // has a window of its own, that holds all of its
+                    // stretch. So this one is remembered to the end of the
+                    // ask's stretch only (remembered to the window's end,
+                    // root views in the second stretch read zeros past the
+                    // first one's megabyte: the card stopped at the entry
+                    // into the world three runs out of three).
+                    if unsized_ask
+                        && tails()
+                        && let Some((_, stretch_end, _)) = mapped_tail_now(address, end)
+                    {
+                        safe_hi = safe_hi.min(stretch_end);
+                    }
                     remember(
                         address,
                         len,
@@ -7340,6 +7622,10 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails() -> bool {
+    #[cfg(test)]
+    if TAILS_IN_TESTS.load(Ordering::Relaxed) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_WINDOW_TAILS").is_some_and(|v| v == "1"))
 }
@@ -7399,6 +7685,148 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     }
     covered
 }
+
+/// Whether the window of an ask without a length ends where the title's
+/// mapped memory does (`VESPER_TAIL_MAPPED=1`; off unless set: at the end
+/// of its 4 MiB cell, as before. Off because the PC stopped in the card's
+/// kernel driver a minute into the first run with it; whether it was the
+/// cause is not known, root SRVs and UAVs being sized views). A root view reads from its address on, and its
+/// window reached to the cell's end whatever lay there: in a drive through
+/// the city such windows held 3.1 to 4.4 GB, of which the title had 1.4 to
+/// 2.2 GB mapped at all and 0.4 to 0.9 GB in one stretch from the lowest
+/// ask (the console cannot read past a page that is not mapped either).
+/// With this on the window ends with the stretch of views that holds the
+/// ask ([`mapped_tail`]); memory no view shows (private memory) keeps the
+/// cell's tail. A view mapped where such a window ends makes every ask
+/// look again ([`title_view_mapped`]).
+fn tail_mapped() -> bool {
+    #[cfg(test)]
+    if TAILS_IN_TESTS.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_TAIL_MAPPED").is_some_and(|v| v == "1"))
+}
+
+/// The tail window of an ask at `address` in the cell `[cell, cell_end)`
+/// whose mapped memory is `runs` (start, bytes; in order, pieces that touch
+/// as one): (the window's start, where the mapped stretch ends, the
+/// window's end). `None`: no run holds the ask. The cell is 4 MiB.
+fn mapped_tail(runs: &[(u64, u64)], address: u64, cell_end: u64) -> Option<(u64, u64, u64)> {
+    let &(run, bytes) = runs.iter().find(|&&(run, bytes)| run <= address && address < run + bytes)?;
+    let stretch_end = (run + bytes).min(cell_end);
+    // From where the stretch begins: every ask in it takes one window (from
+    // each ask's own step on, a stretch of megabytes was in a dozen of them).
+    let start = run.max(cell_end - WINDOW);
+    Some((start, stretch_end, stretch_end.next_multiple_of(TAIL_GRID).min(cell_end)))
+}
+
+/// Windows cut at their mapped stretch end on multiples of this: what the
+/// title maps next to a stretch is in the window already, three times in
+/// four (a new window is made for each line the stretch grows past).
+const TAIL_GRID: u64 = 1 << 20;
+
+/// [`mapped_tail`] of an ask at `address` by what the runtime has mapped
+/// in its cell now, with [`tail_mapped`] on.
+fn mapped_tail_now(address: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if !tail_mapped() {
+        return None;
+    }
+    let (cell, len) = window_of(address, end, WINDOW);
+    let runs: Vec<(u64, u64)> =
+        crate::inplace::shown_runs(cell as usize, len as usize).into_iter().map(|(at, bytes)| (at as u64, bytes as u64)).collect();
+    mapped_tail(&runs, address, cell + len)
+}
+
+/// The tail windows handed out that end before their cell does: where
+/// their mapped stretch ended, to the window's end. A view mapped there
+/// makes the stretch longer than the window ([`title_view_mapped`]).
+static SHORT_TAILS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Since the start: tail windows made shorter than their cell's tail, the
+/// bytes left out, and the times a view mapped at such a window's end made
+/// the asks look again.
+pub(crate) static TAILS_CUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How many times a mapped stretch has outgrown a window cut at its end
+/// (0 for good with [`tail_mapped`] off): the lists' root view slots made
+/// before show a window that does not hold what was mapped since
+/// (`draw.rs` `root_slots_fresh`).
+pub(crate) fn outgrown() -> u64 {
+    OUTGROWN.load(Ordering::Acquire)
+}
+
+static OUTGROWN: AtomicU64 = AtomicU64::new(0);
+
+/// A tail window that ends at `window_end`, before its cell's end, was
+/// handed out for a stretch that ends at `stretch_end`.
+fn short_tail(address: u64, end: u64, stretch_end: u64, window_end: u64) {
+    {
+        let mut tails = SHORT_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+        if tails.len() >= 1 << 16 {
+            // (Windows long gone: every ask looks again once.)
+            tails.clear();
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
+        let reach = tails.entry(stretch_end).or_insert(window_end);
+        *reach = (*reach).max(window_end);
+    }
+    // A view mapped there meanwhile was not seen above: if the stretch has
+    // outgrown the window, the asks look again.
+    if mapped_tail_now(address, end).is_some_and(|(_, now, _)| now > window_end) {
+        OUTGROWN.fetch_add(1, Ordering::SeqCst);
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Of `windows` (start, bytes), the one a tail ask at `address` takes when
+/// its stretch ends at `need`: one that begins at or below the ask and
+/// reaches `need`; the lowest such, the longest of those.
+fn fitting_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, need: u64) -> Option<(u64, u64)> {
+    windows
+        .filter(|&(start, bytes)| start <= address && start + bytes >= need)
+        .min_by_key(|&(start, bytes)| (start, std::cmp::Reverse(bytes)))
+}
+
+/// The runtime mapped a view at `[at, at + len)`.
+pub(crate) fn title_view_mapped(at: usize, len: usize) {
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
+    let mut tails = SHORT_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+    if tails.is_empty() {
+        return;
+    }
+    // (A window is 4 MiB at most past its stretch's end.)
+    let hit: Vec<(u64, u64)> =
+        tails.range(from.saturating_sub(WINDOW)..to).filter(|&(_, &window_end)| window_end >= from).map(|(&s, &w)| (s, w)).collect();
+    let mut outgrown = false;
+    for (stretch_end, window_end) in hit {
+        // Where the stretch that ended at `stretch_end` ends now.
+        let last = stretch_end - 1;
+        let cell_end = (last & !(WINDOW - 1)) + WINDOW;
+        let runs = crate::inplace::shown_runs(last as usize, (cell_end - last) as usize);
+        let now = runs.first().filter(|r| (r.0 as u64) < stretch_end).map_or(stretch_end, |r| ((r.0 + r.1) as u64).min(cell_end));
+        if now == stretch_end {
+            continue;
+        }
+        tails.remove(&stretch_end);
+        if now > window_end {
+            outgrown = true;
+        } else {
+            // Still in the window: nothing to do but to know its new end.
+            let reach = tails.entry(now).or_insert(window_end);
+            *reach = (*reach).max(window_end);
+        }
+    }
+    drop(tails);
+    if outgrown {
+        TAILS_CUT[2].fetch_add(1, Ordering::Relaxed);
+        OUTGROWN.fetch_add(1, Ordering::SeqCst);
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+static TAILS_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Of `windows` (start, bytes; in order), the longest tail a tail ask at
 /// `address` can take: the first that begins in the ask's cell at or below
@@ -7632,9 +8060,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     // The window is there already (nearly always): check under `LOOSE.read()`
     // for all modes first so 14 recording/heap threads never serialize on `LOOSE.write()`.
+    // A root view's window ends with what the title mapped ([`tail_mapped`]).
+    let mapped = if unsized_ask && tails() { mapped_tail_now(address, end) } else { None };
+    let cell_end = cell + window_of(address, end, WINDOW).1;
     {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        let existing_key = if unsized_ask && tails() {
+        let existing_key = if let Some((_, stretch_end, need)) = mapped {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let key = fitting_tail(there, address, need);
+            if let Some((start, bytes)) = key
+                && start + bytes < cell_end
+            {
+                drop(map);
+                short_tail(address, end, stretch_end, start + bytes);
+                let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(shadow) = map.get(&(start, bytes)) {
+                    note(shadow);
+                    return Some(shadow.clone());
+                }
+                return loose(address, end, unsized_ask, any);
+            }
+            key
+        } else if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end)
         } else if any && fine() && !unsized_ask {
@@ -7648,8 +8095,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
+    // A slot's view of memory the title let go: no window (`find_for_slot`).
+    if !unsized_ask && SLOT_ASK.with(std::cell::Cell::get) && dead_windows() && dead_ask(address, end) {
+        return None;
+    }
+    if let Some((_, stretch_end, need)) = mapped
+        && need < cell_end
+    {
+        short_tail(address, end, stretch_end, need);
+    }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if let Some((start, _, need)) = mapped {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        fitting_tail(there, address, need).unwrap_or_else(|| {
+            if need < cell_end {
+                TAILS_CUT[0].fetch_add(1, Ordering::Relaxed);
+                TAILS_CUT[1].fetch_add(cell_end - need, Ordering::Relaxed);
+            }
+            (start, need - start)
+        })
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
@@ -8610,5 +9075,334 @@ mod track2_tests {
             crate::inplace::title_memory_section_gone(section as usize);
             CloseHandle(section);
         }
+    }
+}
+
+#[cfg(test)]
+mod dead_window_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    /// Reserved memory of `len` bytes, released when dropped.
+    struct Reserved(usize, usize);
+
+    impl Reserved {
+        fn new(len: usize) -> Reserved {
+            // SAFETY: a fresh reservation of our own.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            assert_ne!(at, 0);
+            Reserved(at, len)
+        }
+
+        fn commit(&self, offset: usize, len: usize) {
+            // SAFETY: inside our reservation.
+            assert!(!unsafe { VirtualAlloc((self.0 + offset) as _, len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+
+        fn decommit(&self, offset: usize, len: usize) {
+            // SAFETY: inside our reservation; nothing reads it any more.
+            assert_ne!(unsafe { VirtualFree((self.0 + offset) as _, len, MEM_DECOMMIT) }, 0);
+        }
+    }
+
+    impl Drop for Reserved {
+        fn drop(&mut self) {
+            // What a test left of its memory goes with it, so that the next
+            // reservation (often at the same address) starts from nothing.
+            let (from, to) = (self.0 as u64, (self.0 + self.1) as u64);
+            let overlaps = |&(start, end): &(u64, u64)| start < to && from < end;
+            LOOSE.write().unwrap().retain(|&(start, len), _| !overlaps(&(start, start + len)));
+            DEAD_ASKS.lock().unwrap().retain(|range| !overlaps(range));
+            DEAD_SEEN.lock().unwrap().retain(|&(start, len)| !overlaps(&(start, start + len)));
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: our own reservation.
+            unsafe { VirtualFree(self.0 as _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The window of title memory holding `address`, as the table keeps it.
+    fn window_at(address: u64) -> Option<(u64, u64)> {
+        let map = LOOSE.read().unwrap();
+        map.iter().find(|(_, s)| s.start <= address && address < s.start + s.len).map(|(&key, _)| key)
+    }
+
+    /// Memory is dead only with no page committed, the pages between its
+    /// first and last too.
+    #[test]
+    fn memory_is_dead_only_with_no_page_committed() {
+        let memory = Reserved::new(3 << 16);
+        let (start, end) = (memory.0 as u64, (memory.0 + memory.1) as u64);
+        assert!(none_committed(start, end), "reserved only");
+        memory.commit(1 << 16, 4096);
+        assert!(!none_committed(start, end), "a page in the middle");
+        memory.decommit(1 << 16, 4096);
+        assert!(none_committed(start, end), "let go again");
+        memory.commit(0, 3 << 16);
+        assert!(!none_committed(start, end), "all of it");
+    }
+
+    /// A slot's ask over memory the title let go makes no window; once the
+    /// memory is committed again it does, and other asks make one anyway.
+    #[test]
+    fn a_slot_ask_over_dead_memory_makes_no_window() {
+        if host().is_none() || !dead_windows() {
+            return;
+        }
+        let memory = Reserved::new(4 << 20);
+        let at = memory.0 as u64 + 0x3000;
+        assert!(find_for_slot(at, 0x400).is_none());
+        assert!(window_at(at).is_none());
+        memory.commit(0, 1 << 16);
+        let made = find_for_slot(at, 0x400);
+        assert!(made.is_some(), "committed again");
+        drop(made);
+        if let Some(key) = window_at(at) {
+            LOOSE.write().unwrap().remove(&key);
+        }
+        DEAD_ASKS.lock().unwrap().remove(&(at, at + 0x400));
+    }
+
+    /// The sweep lets a window over dead memory go once it was found dead
+    /// twice and nothing but the table holds its buffer.
+    #[test]
+    fn the_sweep_lets_go_of_a_window_over_dead_memory() {
+        if host().is_none() || !dead_windows() {
+            return;
+        }
+        let memory = Reserved::new(4 << 20);
+        memory.commit(0, 1 << 16);
+        let at = memory.0 as u64 + 0x2000;
+        let window = find_for_slot(at, 0x400).expect("a window over committed memory");
+        // As a slot would: the buffer, not the copy.
+        let slot = window.buffer.clone();
+        drop(window);
+        let key = window_at(at).expect("the window is in the table");
+        memory.decommit(0, 1 << 16);
+        dead_window_sweep();
+        dead_window_sweep();
+        assert_eq!(window_at(at), Some(key), "held by the slot");
+        drop(slot);
+        dead_window_sweep();
+        assert_eq!(window_at(at), None, "let go");
+    }
+
+    /// A window a root view asked for (no length: the view reads on to the
+    /// window's end) goes once all from its lowest ask to its end is dead,
+    /// and not while a page past the ask is still committed.
+    #[test]
+    fn a_root_view_window_goes_only_when_dead_to_its_end() {
+        if host().is_none() || !dead_windows() {
+            return;
+        }
+        let memory = Reserved::new(4 << 20);
+        memory.commit(0, 2 << 20);
+        let at = memory.0 as u64 + 0x1000;
+        let window = find(at, 1).expect("a window over committed memory");
+        let slot = window.buffer.clone();
+        drop(window);
+        let key = window_at(at).expect("the window is in the table");
+        drop(slot);
+        // The asked page is let go; memory further on, which the view reads, is not.
+        memory.decommit(0, 1 << 16);
+        dead_window_sweep();
+        dead_window_sweep();
+        assert_eq!(window_at(at), Some(key), "read on past the ask");
+        memory.decommit(0, 2 << 20);
+        dead_window_sweep();
+        dead_window_sweep();
+        assert_eq!(window_at(at), None, "dead to its end");
+    }
+
+    /// The tail of an ask ends where its mapped stretch does, on the tail
+    /// step, and never past the cell; it begins on the ask's step, or where
+    /// the stretch begins.
+    #[test]
+    fn a_tail_ends_with_the_mapped_stretch() {
+        const K64: u64 = 64 << 10;
+        let cell = 0x7_4000_0000u64;
+        let cell_end = cell + WINDOW;
+        // Two pages mapped from the cell's start, a gap, then five more.
+        let runs = [(cell, 2 * K64), (cell + 8 * K64, 5 * K64)];
+        assert_eq!(mapped_tail(&runs, cell + 0x100, cell_end), Some((cell, cell + 2 * K64, cell + TAIL_GRID)));
+        // In the second stretch: begins where the stretch does, wherever in it the ask is.
+        assert_eq!(
+            mapped_tail(&runs, cell + 12 * K64 + 8, cell_end),
+            Some((cell + 8 * K64, cell + 13 * K64, cell + 16 * K64))
+        );
+        // In the gap: nothing holds the ask.
+        assert_eq!(mapped_tail(&runs, cell + 4 * K64, cell_end), None);
+        // Mapped to the cell's end: the whole tail, as before.
+        let whole = [(cell, WINDOW)];
+        assert_eq!(mapped_tail(&whole, cell + TAIL_STEP + 5, cell_end), Some((cell, cell_end, cell_end)));
+        // A stretch that began below the cell: from the cell's start.
+        let below = [(cell - K64, 3 * K64)];
+        assert_eq!(mapped_tail(&below, cell + 16, cell_end), Some((cell, cell + 2 * K64, cell + TAIL_GRID)));
+        // A stretch that goes on past the cell is cut at the cell.
+        let long = [(cell + WINDOW - K64, 3 * K64)];
+        assert_eq!(mapped_tail(&long, cell + WINDOW - 16, cell_end), Some((cell + WINDOW - K64, cell_end, cell_end)));
+    }
+
+    /// A tail ask takes a window that begins at or below it and reaches
+    /// its stretch's end: the lowest, and of those the longest.
+    #[test]
+    fn a_tail_ask_takes_a_window_that_reaches_its_stretch() {
+        let c = 0x7_8000_0000u64;
+        let windows = [(c, 0x4_0000), (c, 0x8_0000), (c + 0x4_0000, 0x10_0000), (c + 0x20_0000, 0x4_0000)];
+        assert_eq!(fitting_tail(windows.into_iter(), c + 0x1000, c + 0x3_0000), Some((c, 0x8_0000)));
+        assert_eq!(fitting_tail(windows.into_iter(), c + 0x5_0000, c + 0x9_0000), Some((c + 0x4_0000, 0x10_0000)));
+        // None reaches far enough, or all begin above the ask.
+        assert_eq!(fitting_tail(windows.into_iter(), c + 0x5_0000, c + 0x30_0000), None);
+        assert_eq!(fitting_tail([(c + 0x4_0000, 0x10_0000)].into_iter(), c + 0x1000, c + 0x2000), None);
+    }
+
+    /// A root view's window is as long as what the title mapped from the
+    /// ask on; when the title maps more where it ends, the next ask gets a
+    /// window that holds that too.
+    #[test]
+    fn a_root_view_window_follows_what_the_title_mapped() {
+        const K64: usize = 64 << 10;
+        if host().is_none() {
+            return;
+        }
+        TAILS_IN_TESTS.store(true, Ordering::Relaxed);
+        let memory = Reserved::new(12 << 20);
+        memory.commit(0, 12 << 20);
+        let cell = (memory.0 as u64).next_multiple_of(WINDOW);
+        crate::inplace::title_memory_view(cell as usize, 2 * K64, 7001, 0);
+        let first = find(cell + 0x1000, 1).expect("a window");
+        assert_eq!((first.start, first.len), (cell, TAIL_GRID), "to the end of what is mapped, on the grid");
+        // An ask higher in the stretch takes the same window.
+        let higher = find(cell + K64 as u64 + 8, 1).expect("a window");
+        assert!(Arc::ptr_eq(&first, &higher));
+        // More is mapped where the stretch ended, within the window: the
+        // window holds it, and no ask has to look again.
+        let looks = TAILS_CUT[2].load(Ordering::Relaxed);
+        crate::inplace::title_memory_view(cell as usize + 2 * K64, 14 * K64, 7001, 2 * K64 as u64);
+        assert_eq!(TAILS_CUT[2].load(Ordering::Relaxed), looks);
+        let same = find(cell + 0x1000, 1).expect("a window");
+        assert!(Arc::ptr_eq(&first, &same));
+        // Mapped past the window's end: a longer window from then on.
+        crate::inplace::title_memory_view(cell as usize + 16 * K64, 4 * K64, 7001, 16 * K64 as u64);
+        assert_eq!(TAILS_CUT[2].load(Ordering::Relaxed), looks + 1);
+        assert!(outgrown() > 0, "lists make their root view slots again");
+        let second = find(cell + 0x1000, 1).expect("a window");
+        assert_eq!((second.start, second.len), (cell, 2 * TAIL_GRID));
+        drop((higher, same));
+        // And one mapped to the cell's end is the cell's tail, as before.
+        crate::inplace::title_memory_view(cell as usize + 20 * K64, WINDOW as usize - 20 * K64, 7001, 20 * K64 as u64);
+        let third = find(cell + 0x1000, 1).expect("a window");
+        assert_eq!((third.start, third.len), (cell, WINDOW));
+        drop((first, second, third));
+        crate::inplace::views_gone(cell as usize, WINDOW as usize);
+        TAILS_IN_TESTS.store(false, Ordering::Relaxed);
+    }
+
+    /// Two stretches in one megabyte: the window of the first ends on the
+    /// megabyte and so lies over the second one's start, but an ask in the
+    /// second gets a window that holds all of the second (what a thread
+    /// remembers of the first ask ends with the first stretch).
+    #[test]
+    fn an_ask_in_another_stretch_is_not_given_a_window_too_short() {
+        const K64: usize = 64 << 10;
+        if host().is_none() {
+            return;
+        }
+        TAILS_IN_TESTS.store(true, Ordering::Relaxed);
+        let memory = Reserved::new(12 << 20);
+        memory.commit(0, 12 << 20);
+        let cell = (memory.0 as u64).next_multiple_of(WINDOW);
+        crate::inplace::title_memory_view(cell as usize, 2 * K64, 7002, 0);
+        crate::inplace::title_memory_view(cell as usize + 8 * K64, 16 * K64, 7002, 8 * K64 as u64);
+        let second_end = cell + 24 * K64 as u64;
+        let first = find(cell + 0x1000, 1).expect("a window");
+        assert_eq!((first.start, first.len), (cell, TAIL_GRID));
+        for _ in 0..2 {
+            let second = find(cell + 9 * K64 as u64, 1).expect("a window");
+            assert!(second.start + second.len >= second_end, "the window ends at {:#x}, the stretch at {second_end:#x}", second.start + second.len);
+        }
+        // And an ask in the first stretch still takes the first window.
+        let again = find(cell + 0x2000, 1).expect("a window");
+        assert!(Arc::ptr_eq(&first, &again));
+        drop((first, again));
+        crate::inplace::views_gone(cell as usize, WINDOW as usize);
+        TAILS_IN_TESTS.store(false, Ordering::Relaxed);
+    }
+
+    /// A window reaches for a root view only from an ask in the stretch it
+    /// holds; an ask in a stretch past its end is given one that holds that.
+    #[test]
+    fn a_window_reaches_only_while_it_holds_the_stretch() {
+        const K64: usize = 64 << 10;
+        if host().is_none() {
+            return;
+        }
+        TAILS_IN_TESTS.store(true, Ordering::Relaxed);
+        let memory = Reserved::new(12 << 20);
+        memory.commit(0, 12 << 20);
+        let cell = (memory.0 as u64).next_multiple_of(WINDOW);
+        crate::inplace::title_memory_view(cell as usize, 2 * K64, 7003, 0);
+        crate::inplace::title_memory_view(cell as usize + 8 * K64, 16 * K64, 7003, 8 * K64 as u64);
+        let second_end = cell + 24 * K64 as u64;
+        let first = find(cell + 0x1000, 1).expect("a window");
+        assert!(tail_reaches(&first, cell + 0x2000), "in the first stretch");
+        assert!(!tail_reaches(&first, cell + 9 * K64 as u64), "the second stretch ends past the window");
+        let second = find_root(cell + 9 * K64 as u64).expect("a window");
+        assert!(second.start + second.len >= second_end, "the window ends at {:#x}, the stretch at {second_end:#x}", second.start + second.len);
+        assert!(tail_reaches(&second, cell + 9 * K64 as u64));
+        drop((first, second));
+        crate::inplace::views_gone(cell as usize, WINDOW as usize);
+        TAILS_IN_TESTS.store(false, Ordering::Relaxed);
+    }
+
+    /// A thread that remembers a window too short for a root view's ask
+    /// (the first stretch's, for an ask in the second) does not hand it
+    /// out: the ask looks again past what the threads remember.
+    #[test]
+    fn a_root_view_is_looked_up_again_when_a_thread_remembers_a_short_window() {
+        const K64: usize = 64 << 10;
+        if host().is_none() {
+            return;
+        }
+        TAILS_IN_TESTS.store(true, Ordering::Relaxed);
+        let memory = Reserved::new(12 << 20);
+        memory.commit(0, 12 << 20);
+        let cell = (memory.0 as u64).next_multiple_of(WINDOW);
+        crate::inplace::title_memory_view(cell as usize, 2 * K64, 7004, 0);
+        crate::inplace::title_memory_view(cell as usize + 8 * K64, 16 * K64, 7004, 8 * K64 as u64);
+        let second_end = cell + 24 * K64 as u64;
+        let first = find(cell + 0x1000, 1).expect("a window");
+        let ask = cell + 9 * K64 as u64;
+        remember(
+            ask,
+            1,
+            first.start,
+            first.start + first.len,
+            generation_for(ask, 1),
+            LOOSE_CHANGED.load(Ordering::Acquire),
+            loose_mode(true, false),
+            &first,
+        );
+        let (short, still) = (TAIL_SHORT[0].load(Ordering::Relaxed), TAIL_SHORT[1].load(Ordering::Relaxed));
+        let found = find_root(ask).expect("a window");
+        assert!(found.start + found.len >= second_end, "the window ends at {:#x}, the stretch at {second_end:#x}", found.start + found.len);
+        // (With `VESPER_QUICK_FIND=0` nothing is remembered and the first
+        // lookup is right.)
+        assert!(TAIL_SHORT[0].load(Ordering::Relaxed) - short <= 1);
+        assert_eq!(TAIL_SHORT[1].load(Ordering::Relaxed), still);
+        drop((first, found));
+        crate::inplace::views_gone(cell as usize, WINDOW as usize);
+        TAILS_IN_TESTS.store(false, Ordering::Relaxed);
+    }
+
+    /// Off, nothing is refused.
+    #[test]
+    fn a_window_over_live_memory_is_never_found_dead() {
+        let memory = Reserved::new(1 << 16);
+        memory.commit(0, 1 << 16);
+        let (start, end) = (memory.0 as u64, (memory.0 + memory.1) as u64);
+        assert!(!dead_ask(start, end));
+        assert!(!DEAD_ASKS.lock().unwrap().contains(&(start, end)));
     }
 }

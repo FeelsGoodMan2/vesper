@@ -145,6 +145,48 @@ struct ShaderHeap {
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<ShaderHeap>> = std::sync::RwLock::new(Vec::new());
 
+/// Makes null the slots of all shader-visible view heaps that view one of
+/// the host buffers `dead` (their raw pointers): windows over title memory
+/// the title let go (`crate::shadow::dead_window_sweep`). Gives the range of
+/// title memory each slot made null views.
+#[cfg(windows)]
+pub(crate) fn null_dead_slots(dead: &std::collections::HashSet<usize>) -> Vec<(u64, u64)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut nulled = Vec::new();
+    for entry in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` lock we hold here.
+        let heap = unsafe { &*(entry.ptr as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            nulled.extend(host.null_dead(dead));
+        }
+    }
+    nulled
+}
+
+/// Makes again, when next asked for, the buffer view slots of all
+/// shader-visible view heaps that read nothing and view one of `ranges` of
+/// title memory, which is committed again. Gives how many.
+#[cfg(windows)]
+pub(crate) fn remake_slots_over(ranges: &[(u64, u64)]) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut made = 0;
+    for entry in heaps.iter() {
+        // SAFETY: as in `null_dead_slots`.
+        let heap = unsafe { &*(entry.ptr as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            made += host.remake_over(ranges);
+        }
+    }
+    made
+}
+
 /// Sentinel API key stored when our own descriptor API mirrored a non-view record
 /// (kind bits `11` never occur in valid view records, which use kinds `0`, `1`, `2`,
 /// and `0` is reserved for unset).
