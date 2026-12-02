@@ -7688,17 +7688,18 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Whether the window of an ask without a length ends where the title's
 /// mapped memory does (`VESPER_TAIL_MAPPED=1`; off unless set: at the end
-/// of its 4 MiB cell, as before. Off because the PC stopped in the card's
-/// kernel driver a minute into the first run with it; whether it was the
-/// cause is not known, root SRVs and UAVs being sized views). A root view reads from its address on, and its
-/// window reached to the cell's end whatever lay there: in a drive through
-/// the city such windows held 3.1 to 4.4 GB, of which the title had 1.4 to
-/// 2.2 GB mapped at all and 0.4 to 0.9 GB in one stretch from the lowest
-/// ask (the console cannot read past a page that is not mapped either).
-/// With this on the window ends with the stretch of views that holds the
-/// ask ([`mapped_tail`]); memory no view shows (private memory) keeps the
-/// cell's tail. A view mapped where such a window ends makes every ask
-/// look again ([`title_view_mapped`]).
+/// of its 4 MiB cell, as before). A root view reads from its address on,
+/// and its window reached to the cell's end whatever lay there: in a drive
+/// through the open world such windows held 3.1 to 4.4 GB, of which the
+/// title had 1.4 to 2.2 GB mapped at all and 0.4 to 0.9 GB in one stretch
+/// from the lowest ask (the console cannot read past a page that is not
+/// mapped either). With this on the window ends with the stretch of views
+/// that holds the ask ([`mapped_tail`]); memory no view shows (private
+/// memory) keeps the cell's tail. A stretch that outgrows such a window
+/// makes the asks look again ([`title_view_mapped`]). Off unless set: it
+/// has run for minutes at a time only, and a version of it without the
+/// check at the binds ([`find_root`]) stopped the card on entering the
+/// world.
 fn tail_mapped() -> bool {
     #[cfg(test)]
     if TAILS_IN_TESTS.load(Ordering::Relaxed) {
