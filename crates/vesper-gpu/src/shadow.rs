@@ -3930,9 +3930,14 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// 1.0 to 3.1 GB of the PC's memory, stood over title memory no longer
 /// committed in a 19-minute run, which [`let_go_idle`] could never let go.
 /// With this on, [`dead_window_sweep`] makes those slots null (the console's
-/// would fault there) and lets the windows go, and a slot's ask over such
-/// memory makes no window ([`find_for_slot`]); a slot made null so is made
-/// again once its memory is committed again.
+/// would fault there) and lets the windows go, and a slot's later ask inside
+/// the range of a window it let go makes no window ([`find_for_slot`],
+/// [`dead_ask`]) until the title maps that memory again
+/// ([`title_memory_back`]) or a page at its ends is committed again; then
+/// the slots made null or refused are made again. An ask is not judged by
+/// the memory as it is at the moment of the ask: a view asked for just
+/// before the title mapped its memory then read nothing for seconds, and
+/// with hardware ray tracing that stopped the card on entering the world.
 fn dead_windows() -> bool {
     #[cfg(test)]
     {
@@ -3947,12 +3952,24 @@ fn dead_windows() -> bool {
 
 thread_local!(static SLOT_ASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
-/// The asks over dead memory refused or made null so far, (start, end):
-/// a refused one is refused again without the walk, and the sweep looks
-/// for the ones whose memory came back.
+/// The asked ranges (low, high) of the windows [`dead_window_sweep`] let go
+/// as their memory was dead: a slot's ask inside one is refused
+/// ([`dead_ask`]) until the title maps memory over it again
+/// ([`title_memory_back`]) or the sweep finds a page at its ends committed
+/// again. Nothing else is put here: an ask over memory not mapped yet, of
+/// which no window was let go, gets a window as before.
 static DEAD_ASKS: Mutex<std::collections::BTreeSet<(u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
 
-/// The most asks [`DEAD_ASKS`] keeps; past it, asks are not refused.
+/// How many ranges [`DEAD_ASKS`] holds, so that an ask and a mapping look
+/// at nothing more while it holds none.
+static DEAD_ASKS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Ranges taken out of [`DEAD_ASKS`] as the title mapped memory over them:
+/// their slots are made again by the thread that submits
+/// ([`dead_back_drain`]), not by the title's mapping thread.
+static DEAD_BACK: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The most ranges [`DEAD_ASKS`] keeps; past it, asks are not refused.
 const DEAD_ASKS_MOST: usize = 1 << 16;
 
 /// Windows found over dead memory by the last sweep: one found so again is
@@ -3961,7 +3978,7 @@ static DEAD_SEEN: Mutex<std::collections::BTreeSet<(u64, u64)>> = Mutex::new(std
 
 /// Since the start: windows let go as their memory was dead, their bytes,
 /// slots made null for it, slots made again as their memory came back,
-/// and asks refused.
+/// and asks refused inside ranges let go.
 pub(crate) static DEAD_GONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether no page of `[start, end)` is committed: the quick look first
@@ -3995,25 +4012,67 @@ fn ends_committed(start: u64, end: u64) -> bool {
     crate::texture::committed(start as *const u8, 1) || crate::texture::committed((end - 1) as *const u8, 1)
 }
 
-/// Whether a slot's ask of `[address, end)` is over dead memory: refused.
+/// Whether a slot's ask of `[address, end)` is refused: it lies inside the
+/// range of a window [`dead_window_sweep`] let go ([`DEAD_ASKS`]), and its
+/// first and last pages are not committed. The memory is not looked at
+/// further: an ask over memory the title has not mapped yet (it may map it
+/// a moment later) gets a window, as before [`dead_windows`].
 fn dead_ask(address: u64, end: u64) -> bool {
-    if end <= address || ends_committed(address, end) {
+    if end <= address || DEAD_ASKS_LEN.load(Ordering::Acquire) == 0 || ends_committed(address, end) {
         return false;
     }
-    if DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(address, end)) {
+    let asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let inside = asks.range(..=(address, u64::MAX)).rev().take(16).any(|&(low, high)| low <= address && end <= high);
+    if inside {
         DEAD_GONE[4].fetch_add(1, Ordering::Relaxed);
-        return true;
     }
-    if !none_committed(address, end) {
-        return false;
+    inside
+}
+
+/// The title mapped memory at `[at, at + len)`: the ranges of windows let go
+/// over it ([`DEAD_ASKS`]) refuse no ask from now on, and their slots are
+/// queued to be made again ([`DEAD_BACK`], [`dead_back_drain`]). Nothing
+/// more here: this runs on the title's mapping thread.
+pub(crate) fn title_memory_back(at: usize, len: usize) {
+    if DEAD_ASKS_LEN.load(Ordering::Acquire) == 0 {
+        return;
     }
-    let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
-    if asks.len() >= DEAD_ASKS_MOST {
-        return false;
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
+    let back: Vec<(u64, u64)> = {
+        let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let back: Vec<(u64, u64)> = asks.range(..(to, 0)).filter(|&&(_, high)| from < high).copied().collect();
+        for range in &back {
+            asks.remove(range);
+        }
+        DEAD_ASKS_LEN.store(asks.len(), Ordering::Release);
+        back
+    };
+    if !back.is_empty() {
+        DEAD_BACK.lock().unwrap_or_else(|e| e.into_inner()).extend(back);
     }
-    asks.insert((address, end));
-    DEAD_GONE[4].fetch_add(1, Ordering::Relaxed);
-    true
+}
+
+/// Makes again the slots over the ranges [`title_memory_back`] queued.
+/// Called before a submission starts, by the thread that submits.
+fn dead_back_drain() {
+    let ranges = std::mem::take(&mut *DEAD_BACK.lock().unwrap_or_else(|e| e.into_inner()));
+    if ranges.is_empty() {
+        return;
+    }
+    let made = crate::descriptor::remake_slots_over(&ranges);
+    DEAD_GONE[3].fetch_add(made, Ordering::Relaxed);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if made > 0 {
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if n < 16 || n.is_multiple_of(16) {
+            tracing::info!(
+                "slots over memory the title mapped again made again: {} ranges, {} slots ({} so far)",
+                ranges.len(),
+                made,
+                DEAD_GONE[3].load(Ordering::Relaxed)
+            );
+        }
+    }
 }
 
 /// Starts [`dead_window_sweep`] every five seconds on a thread of its own
@@ -4039,10 +4098,14 @@ fn start_dead_sweep() {
 /// root view asked for it: a list that may still read through a root view
 /// holds the window, so none does when it goes),
 /// has the slots that view it made null and goes when nothing else holds
-/// its buffer, as [`let_go_idle`] lets idle ones go. Slots made null so,
-/// and slots refused a window, are made again once a page of their memory
-/// is committed again. Gives the windows found dead, the slots made null
-/// and the windows let go.
+/// its buffer, as [`let_go_idle`] lets idle ones go. The range so tested of
+/// each window let go is kept ([`DEAD_ASKS`]): a slot's ask inside it is
+/// refused from then on, and only then, so that a view asked for just
+/// before its memory is mapped still gets a window. Once the title maps
+/// memory over such a range ([`title_memory_back`]), or, as a fallback
+/// here, a page at its ends is committed again, the range goes and the
+/// slots over it are made again. Gives the windows found dead, the slots
+/// made null and the windows let go.
 pub(crate) fn dead_window_sweep() -> [u64; 3] {
     use windows::core::Interface;
     let candidates: Vec<((u64, u64), u64, u64)> = {
@@ -4058,60 +4121,86 @@ pub(crate) fn dead_window_sweep() -> [u64; 3] {
             })
             .collect()
     };
-    let dead: Vec<(u64, u64)> = candidates.into_iter().filter(|&(_, low, high)| none_committed(low, high)).map(|c| c.0).collect();
-    let due: Vec<(u64, u64)> = {
+    // (With the range tested, kept for the windows that go.)
+    let dead: Vec<((u64, u64), u64, u64)> = candidates.into_iter().filter(|&(_, low, high)| none_committed(low, high)).collect();
+    let due: Vec<((u64, u64), u64, u64)> = {
         let mut seen = DEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let due = dead.iter().copied().filter(|key| seen.contains(key)).collect();
-        *seen = dead.iter().copied().collect();
+        let due = dead.iter().copied().filter(|(key, _, _)| seen.contains(key)).collect();
+        *seen = dead.iter().map(|c| c.0).collect();
         due
     };
     // The slots that view them read nothing from now on.
     let buffers: std::collections::HashSet<usize> = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        due.iter().filter_map(|key| map.get(key)).map(|s| s.buffer.as_raw() as usize).collect()
+        due.iter().filter_map(|(key, _, _)| map.get(key)).map(|s| s.buffer.as_raw() as usize).collect()
     };
     let nulled = if buffers.is_empty() { Vec::new() } else { crate::descriptor::null_dead_slots(&buffers) };
     DEAD_GONE[2].fetch_add(nulled.len() as u64, Ordering::Relaxed);
-    {
-        let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
-        for &range in &nulled {
-            if asks.len() < DEAD_ASKS_MOST {
-                asks.insert(range);
-            }
-        }
-    }
-    let gone: Vec<Arc<Shadow>> = {
+    let gone: Vec<(Arc<Shadow>, (u64, u64))> = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let free: Vec<(u64, u64)> = due
+        let free: Vec<((u64, u64), u64, u64)> = due
             .iter()
             .copied()
-            .filter(|key| map.get(key).is_some_and(|s| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1))
+            .filter(|(key, _, _)| map.get(key).is_some_and(|s| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1))
             .collect();
-        free.iter().filter_map(|key| map.remove(key)).collect()
+        free.iter().filter_map(|&(key, low, high)| map.remove(&key).map(|s| (s, (low, high)))).collect()
     };
     let went = gone.len() as u64;
     if went > 0 {
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         crate::descriptor::host::bump_list_views_gen();
-    }
-    for shadow in gone {
-        DEAD_GONE[0].fetch_add(1, Ordering::Relaxed);
-        DEAD_GONE[1].fetch_add(shadow.len, Ordering::Relaxed);
-        crate::host::retire(shadow);
-    }
-    // Memory that came back: its slots are made again.
-    let back: Vec<(u64, u64)> = {
-        let asks: Vec<(u64, u64)> = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
-        asks.into_iter().filter(|&(start, end)| ends_committed(start, end)).collect()
-    };
-    if !back.is_empty() {
-        {
-            let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
-            for range in &back {
-                asks.remove(range);
+        // Asks inside what went are refused from now on.
+        let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, range) in &gone {
+            if asks.len() < DEAD_ASKS_MOST {
+                asks.insert(*range);
             }
         }
-        DEAD_GONE[3].fetch_add(crate::descriptor::remake_slots_over(&back), Ordering::Relaxed);
+        DEAD_ASKS_LEN.store(asks.len(), Ordering::Release);
+    }
+    let mut bytes = 0;
+    for (shadow, _) in gone {
+        DEAD_GONE[0].fetch_add(1, Ordering::Relaxed);
+        DEAD_GONE[1].fetch_add(shadow.len, Ordering::Relaxed);
+        bytes += shadow.len;
+        crate::host::retire(shadow);
+    }
+    if went > 0 {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if n < 16 || n.is_multiple_of(16) {
+            let d: Vec<u64> = DEAD_GONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+            tracing::info!(
+                "windows over memory the title let go: {} let go ({} MB), {} slots made null; so far {} windows ({} MB), {} slots made null, {} made again, {} asks refused",
+                went,
+                bytes >> 20,
+                nulled.len(),
+                d[0],
+                d[1] >> 20,
+                d[2],
+                d[3],
+                d[4]
+            );
+        }
+    }
+    // Memory that came back without the title mapping it (a fallback to
+    // `title_memory_back`): a range whose first or last page is committed
+    // again refuses no ask, and its slots are made again.
+    if DEAD_ASKS_LEN.load(Ordering::Acquire) > 0 {
+        let back: Vec<(u64, u64)> = {
+            let asks: Vec<(u64, u64)> = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+            asks.into_iter().filter(|&(start, end)| ends_committed(start, end)).collect()
+        };
+        if !back.is_empty() {
+            {
+                let mut asks = DEAD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+                for range in &back {
+                    asks.remove(range);
+                }
+                DEAD_ASKS_LEN.store(asks.len(), Ordering::Release);
+            }
+            DEAD_GONE[3].fetch_add(crate::descriptor::remake_slots_over(&back), Ordering::Relaxed);
+        }
     }
     [dead.len() as u64, nulled.len() as u64, went]
 }
@@ -4176,6 +4265,9 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     start_dead_sweep();
+    if dead_windows() {
+        dead_back_drain();
+    }
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = u64::MAX;
@@ -7274,9 +7366,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// As [`find`], for the buffer view of a descriptor slot: with
-/// [`dead_windows`] on, an ask over title memory of which no page is
-/// committed any more makes no window ([`dead_ask`]); the slot then reads
-/// nothing, as the console's would fault.
+/// [`dead_windows`] on, an ask inside the range of a window the sweep let go
+/// as its memory was dead makes no window ([`dead_ask`]); the slot then
+/// reads nothing, as the console's would fault.
 pub(crate) fn find_for_slot(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let was = SLOT_ASK.with(|s| s.replace(true));
     let found = find(address, len);
@@ -8096,7 +8188,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
-    // A slot's view of memory the title let go: no window (`find_for_slot`).
+    // A slot's view inside a window let go over memory the title let go: no
+    // window (`find_for_slot`).
     if !unsized_ask && SLOT_ASK.with(std::cell::Cell::get) && dead_windows() && dead_ask(address, end) {
         return None;
     }
@@ -9115,7 +9208,12 @@ mod dead_window_tests {
             let (from, to) = (self.0 as u64, (self.0 + self.1) as u64);
             let overlaps = |&(start, end): &(u64, u64)| start < to && from < end;
             LOOSE.write().unwrap().retain(|&(start, len), _| !overlaps(&(start, start + len)));
-            DEAD_ASKS.lock().unwrap().retain(|range| !overlaps(range));
+            {
+                let mut asks = DEAD_ASKS.lock().unwrap();
+                asks.retain(|range| !overlaps(range));
+                DEAD_ASKS_LEN.store(asks.len(), Ordering::Release);
+            }
+            DEAD_BACK.lock().unwrap().retain(|range| !overlaps(range));
             DEAD_SEEN.lock().unwrap().retain(|&(start, len)| !overlaps(&(start, start + len)));
             LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             // SAFETY: our own reservation.
@@ -9144,25 +9242,78 @@ mod dead_window_tests {
         assert!(!none_committed(start, end), "all of it");
     }
 
-    /// A slot's ask over memory the title let go makes no window; once the
-    /// memory is committed again it does, and other asks make one anyway.
+    /// Whether some range of [`DEAD_ASKS`] overlaps `[from, to)`.
+    fn refused_over(from: u64, to: u64) -> bool {
+        DEAD_ASKS.lock().unwrap().iter().any(|&(low, high)| low < to && from < high)
+    }
+
+    /// Commits the first 64 KiB of `memory`, makes a slot's window at `at`
+    /// over it, lets the memory go and sweeps until the window went.
+    fn let_go_by_the_sweep(memory: &Reserved, at: u64) {
+        memory.commit(0, 1 << 16);
+        let window = find_for_slot(at, 0x400).expect("a window over committed memory");
+        drop(window);
+        assert!(window_at(at).is_some(), "the window is in the table");
+        memory.decommit(0, 1 << 16);
+        for _ in 0..3 {
+            dead_window_sweep();
+            if window_at(at).is_none() {
+                break;
+            }
+        }
+        assert_eq!(window_at(at), None, "let go by the sweep");
+    }
+
+    /// A slot's first ask over memory the title has not mapped (it may map
+    /// it a moment later) gets a window, as before dead windows were let
+    /// go, and nothing remembers it as refused.
     #[test]
-    fn a_slot_ask_over_dead_memory_makes_no_window() {
+    fn a_first_ask_over_unmapped_memory_still_gets_a_window() {
         if host().is_none() || !dead_windows() {
             return;
         }
         let memory = Reserved::new(4 << 20);
         let at = memory.0 as u64 + 0x3000;
-        assert!(find_for_slot(at, 0x400).is_none());
-        assert!(window_at(at).is_none());
-        memory.commit(0, 1 << 16);
         let made = find_for_slot(at, 0x400);
-        assert!(made.is_some(), "committed again");
+        assert!(made.is_some(), "a window, though nothing is mapped yet");
+        assert!(!refused_over(at, at + 0x400));
         drop(made);
-        if let Some(key) = window_at(at) {
-            LOOSE.write().unwrap().remove(&key);
+    }
+
+    /// Once the sweep let a window go, a slot's ask inside its range is
+    /// refused; with the memory committed again it gets a window.
+    #[test]
+    fn asks_are_refused_only_after_the_sweep_let_the_window_go() {
+        if host().is_none() || !dead_windows() {
+            return;
         }
-        DEAD_ASKS.lock().unwrap().remove(&(at, at + 0x400));
+        let memory = Reserved::new(4 << 20);
+        let at = memory.0 as u64 + 0x3000;
+        let_go_by_the_sweep(&memory, at);
+        assert!(find_for_slot(at, 0x400).is_none(), "inside what the sweep let go");
+        assert_eq!(window_at(at), None);
+        memory.commit(0, 1 << 16);
+        assert!(find_for_slot(at, 0x400).is_some(), "committed again");
+    }
+
+    /// Memory the title maps again over a range let go queues the range's
+    /// slots to be made again and refuses no ask from then on.
+    #[test]
+    fn memory_mapped_again_is_queued_and_asks_are_let_through() {
+        if host().is_none() || !dead_windows() {
+            return;
+        }
+        let memory = Reserved::new(4 << 20);
+        let at = memory.0 as u64 + 0x3000;
+        let_go_by_the_sweep(&memory, at);
+        assert!(find_for_slot(at, 0x400).is_none(), "inside what the sweep let go");
+        let from = at & !0xffff;
+        title_memory_back(from as usize, 1 << 16);
+        assert!(!refused_over(from, from + (1 << 16)), "the range refuses nothing");
+        assert!(DEAD_BACK.lock().unwrap().iter().any(|&(low, high)| low < from + (1 << 16) && from < high), "queued");
+        assert!(find_for_slot(at, 0x400).is_some(), "let through");
+        dead_back_drain();
+        assert!(DEAD_BACK.lock().unwrap().is_empty());
     }
 
     /// The sweep lets a window over dead memory go once it was found dead

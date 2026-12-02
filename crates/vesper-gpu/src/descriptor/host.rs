@@ -3643,6 +3643,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, 0);
+            // The next pass over the heap looks at the slot again.
+            self.changed.put(index);
             made += 1;
         }
         made
