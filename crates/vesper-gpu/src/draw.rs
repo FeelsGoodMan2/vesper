@@ -3209,6 +3209,15 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        let budget = if bake && left > 0 {
+            // What a bake may read must be there now: up to 96 MiB (enough for
+            // all character skin inputs without multi-hundred-ms frame stalls).
+            (left, 96 << 20)
+        } else if first && early_ms > 0 {
+            (early_ms, 64 << 20)
+        } else {
+            return;
+        };
         let Some(heap) = self
             .heaps
             .iter()
@@ -3221,26 +3230,17 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
-        if has_bake && bake_exact() {
-            // Even if this frame's extra bake upload ms budget is spent, sync
-            // title descriptor copies, wait for any async copy-queue uploads,
-            // and flush ready slot flips so `PS_BakeDecorations` never samples
-            // unflipped placeholder descriptors.
+        let bake = bake && left > 0;
+        if bake && bake_exact() {
+            // Ensure title descriptor copies are synced, any async ahead-uploads
+            // (`VESPER_UPLOAD_AHEAD=1`) have finished, and ready slot flips are
+            // flushed before `PS_BakeDecorations` samples character skin/decoration
+            // inputs.
             crate::descriptor::sync_heaps();
             crate::texture::ahead::wait_all();
             host.texture_views_remade();
             host.texture_slots_flip();
         }
-        let budget = if bake && left > 0 {
-            // What a bake may read must be there now: up to 96 MiB (enough for
-            // all character skin inputs without multi-hundred-ms frame stalls).
-            (left, 96 << 20)
-        } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
-        } else {
-            return;
-        };
-        let bake = bake && left > 0;
         // Note: do NOT skip subsequent bakes in the same frame via `BAKE_SERVED`
         // alone, because aliased virtual-address writes (`blocks_shown_elsewhere`)
         // can overwrite skin/decoration source bytes between bake draws without
@@ -3462,11 +3462,15 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
+        static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
-        let frame_time = frame_ms(frame, now);
+        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+        // (`took` is since the last pass, of any heap and list: several a
+        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
+        // second; `VESPER_TEXTURE_LOOK_MS` counts by the frame's time.)
         let most = match look_ms() {
-            Some(ms) => (ms / frame_time).clamp(1, 256),
-            None => (4000 / frame_time).clamp(16, 256),
+            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
+            None => (4000 / took).clamp(16, 256),
         };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -3926,7 +3930,6 @@ impl State {
             // size for good.)
             let memory = if again.is_none() && heap_recheck() {
                 crate::texture::staged_memory(resource)
-                    .or_else(|| crate::texture::title_span(resource, first))
             } else {
                 None
             };
@@ -3944,15 +3947,22 @@ impl State {
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
-                    if let Some(ahead) = &ahead {
+                    if crate::texture::guard_zero_flips()
+                        && let Some(ahead) = &ahead
+                    {
                         use crate::texture::ahead::Taken;
                         let (Taken::New(job) | Taken::Known(job)) = ahead;
                         let job_clone = job.clone();
                         job.then(move || {
                             let (fp, is_zero) = job_clone.detiled_fingerprint();
-                            if fp != 0 {
+                            if (fp != 0 && fp != print) || is_zero {
                                 let fast_due = is_zero.then(|| crate::frame::current() + 4);
-                                crate::descriptor::host::update_recheck_print(index, write, fp, fast_due);
+                                crate::descriptor::host::update_recheck_print(
+                                    index,
+                                    write,
+                                    if fp != 0 { fp } else { print },
+                                    fast_due,
+                                );
                             }
                         });
                     }

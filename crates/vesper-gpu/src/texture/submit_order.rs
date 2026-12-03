@@ -9,23 +9,23 @@
 //! slots already pointed at them.
 //!
 //! This module routes bindless texture uploads into an epoch-ordered handoff
-//! queue so the next `Host::submit` waits briefly for any in-flight texture
-//! pass opened before the submission boundary and prepends all queued uploads
-//! to its own first list prelude. Controlled by `VESPER_ORDERED_UPLOADS=0`
-//! (enabled by default) and `VESPER_UPLOAD_ORDER_WAIT_US` (default `50000`).
+//! queue so `Host::submit` drains all queued uploads onto its first list
+//! prelude in strict submission order without blocking (`VESPER_ORDERED_UPLOADS=1`
+//! enables; off by default to avoid serializing parallel uploads onto `runs[0]`;
+//! `VESPER_UPLOAD_ORDER_WAIT_US` defaults to `0` us, non-blocking).
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::PreludeUpload;
 
 /// Whether bindless texture uploads are routed in submission order
-/// (`VESPER_ORDERED_UPLOADS=0` disables).
+/// (`VESPER_ORDERED_UPLOADS=1` enables; off by default).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_ORDERED_UPLOADS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_ORDERED_UPLOADS").is_some_and(|v| v == "1"))
 }
 
 fn wait_budget() -> Duration {
@@ -34,7 +34,7 @@ fn wait_budget() -> Duration {
         std::env::var("VESPER_UPLOAD_ORDER_WAIT_US")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(8_000)
+            .unwrap_or(0)
     });
     Duration::from_micros(us)
 }
@@ -43,14 +43,16 @@ struct EpochQueue<T> {
     epoch: u64,
     active: BTreeMap<u64, usize>,
     queued: Vec<T>,
+    seen: HashSet<(u64, u32)>,
 }
 
 impl<T> EpochQueue<T> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             epoch: 0,
             active: BTreeMap::new(),
             queued: Vec::new(),
+            seen: HashSet::new(),
         }
     }
 
@@ -81,7 +83,7 @@ struct Channel<T> {
 }
 
 impl<T> Channel<T> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             state: Mutex::new(EpochQueue::new()),
             done: Condvar::new(),
@@ -121,14 +123,13 @@ impl<T> Channel<T> {
                     break;
                 }
             }
-        } else if state.has_active_through(boundary) {
-            timed_out = true;
         }
+        state.seen.clear();
         (std::mem::take(&mut state.queued), timed_out)
     }
 }
 
-static CHANNEL: Channel<PreludeUpload> = Channel::new();
+static CHANNEL: LazyLock<Channel<PreludeUpload>> = LazyLock::new(Channel::new);
 
 thread_local! {
     static ROUTING: Cell<bool> = const { Cell::new(false) };
@@ -177,15 +178,11 @@ pub(crate) fn routing() -> bool {
 }
 
 /// Enqueues a bindless texture upload for the next submission prelude,
-/// deduplicating identical `(host_copy_serial, first_mip)` entries.
+/// deduplicating identical `(host_copy_serial, first_mip)` entries in O(1).
 pub(crate) fn enqueue(upload: PreludeUpload) {
     let mut state = CHANNEL.state.lock().unwrap_or_else(|e| e.into_inner());
     let key = (upload.copy.serial, upload.staging.first);
-    if !state
-        .queued
-        .iter()
-        .any(|u| (u.copy.serial, u.staging.first) == key)
-    {
+    if state.seen.insert(key) {
         state.queued.push(upload);
     }
 }
@@ -267,5 +264,33 @@ mod tests {
             assert_eq!(routing(), enabled());
         }
         assert!(!routing());
+    }
+
+    #[test]
+    fn zero_timeout_drains_non_blockingly_without_timeout_warning() {
+        let ch = Channel::<u32>::new();
+        let ep = ch.enter();
+        {
+            let mut state = ch.state.lock().unwrap();
+            if state.seen.insert((1, 0)) {
+                state.queued.push(7);
+            }
+            if state.seen.insert((1, 0)) {
+                state.queued.push(8);
+            }
+        }
+        let (claimed, timed_out) = ch.claim_with_timeout(Duration::ZERO);
+        assert!(!timed_out);
+        assert_eq!(claimed, vec![7]);
+        ch.leave(ep);
+        // After draining, `seen` is cleared so the same key can be enqueued again.
+        {
+            let mut state = ch.state.lock().unwrap();
+            assert!(state.seen.insert((1, 0)));
+            state.queued.push(9);
+        }
+        let (claimed2, timed_out2) = ch.claim_with_timeout(Duration::ZERO);
+        assert!(!timed_out2);
+        assert_eq!(claimed2, vec![9]);
     }
 }

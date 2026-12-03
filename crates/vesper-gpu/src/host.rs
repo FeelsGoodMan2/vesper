@@ -1837,9 +1837,6 @@ pub(crate) struct HostList {
     /// Lock-free mirror of `deferred.budget_zeroed`, set after zeroing the
     /// budget for this recording and cleared in [`HostList::reset`].
     budget_zeroed: std::sync::atomic::AtomicBool,
-    /// Whether this recording zeroed `card_budget` using Enhanced Barriers
-    /// (keeping it in `COMMON` without legacy state transitions).
-    budget_enhanced: std::sync::atomic::AtomicBool,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -5154,7 +5151,6 @@ impl Host {
                 card_budget: OnceLock::new(),
                 budget_gpu: std::sync::atomic::AtomicU64::new(0),
                 budget_zeroed: std::sync::atomic::AtomicBool::new(false),
-                budget_enhanced: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -8014,7 +8010,6 @@ impl HostList {
             let between = std::mem::take(&mut deferred.between);
             deferred.clear();
             self.budget_zeroed.store(false, Ordering::Release);
-            self.budget_enhanced.store(false, Ordering::Release);
             (backs, pooled, between)
         };
         give_pooled_uploads(pooled_uploads);
@@ -9020,10 +9015,8 @@ impl HostList {
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget: under Enhanced Barriers (`VESPER_ENHANCED_CLAMP`),
-    /// keeps `card` permanently in `COMMON` (never mixing legacy `ResourceBarrier`
-    /// with Enhanced `D3D12_BUFFER_BARRIER`s); otherwise transitions
-    /// `COMMON -> COPY_DEST -> UNORDERED_ACCESS` until [`HostList::card_budget_out`].
+    /// copy of the budget (`COMMON -> COPY_DEST -> WriteBufferImmediate ->
+    /// UNORDERED_ACCESS` until [`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.raw_state().cast::<ID3D12GraphicsCommandList2>() else {
             return;
@@ -9034,28 +9027,6 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
-        if crate::indirect::enhanced_clamp_list(self).is_some() {
-            // SAFETY: an open list; `card` starts in `COMMON` with no prior
-            // access on this recording, so `WriteBufferImmediate` promotes it
-            // cleanly and the Enhanced buffer barrier publishes the writes to
-            // compute (clamps) and vertex/amplification shading (`launch.hlsl`)
-            // without assigning a legacy resource state.
-            unsafe {
-                let _ = &*self.list;
-                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-                let post = crate::indirect::enhanced_buffer_barrier(
-                    card,
-                    D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
-                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                );
-                if self.list.enhanced_buffers(&[post]) {
-                    self.budget_enhanced.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -9088,22 +9059,6 @@ impl HostList {
         else {
             return;
         };
-        if self.budget_enhanced.load(Ordering::Acquire) {
-            // SAFETY: an open list; both buffers are the list's own and stayed
-            // in `COMMON` under Enhanced Barriers throughout this recording.
-            unsafe {
-                let to_copy = crate::indirect::enhanced_buffer_barrier(
-                    card,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
-                    D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                );
-                let _ = self.list.enhanced_buffers(&[to_copy]);
-                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            }
-            return;
-        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -11117,7 +11072,7 @@ impl Presenter {
                 break;
             }
             if let Some(shot) = self.pending_shots.pop_front() {
-                telemetry::save_bench_shot_png(shot.path, &shot.buffer, &shot.footprint);
+                telemetry::save_bench_shot_png(shot.path, shot.buffer, shot.footprint);
             }
         }
     }
@@ -11855,7 +11810,7 @@ impl Host {
             };
             if let (Some(shot_path), Some((buffer, footprint))) = (bench_shot_path, bench_readback) {
                 if flown == 0 {
-                    telemetry::save_bench_shot_png(shot_path, &buffer, &footprint);
+                    telemetry::save_bench_shot_png(shot_path, buffer, footprint);
                 } else {
                     p.pending_shots.push_back(PendingBenchShot {
                         path: shot_path,

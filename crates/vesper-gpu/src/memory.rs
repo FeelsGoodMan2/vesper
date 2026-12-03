@@ -149,8 +149,8 @@ const BACK: u64 = 256 << 10;
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
 /// Default active fault-mapped page cap when rolling reclaim credit is active
-/// (`4096 * 64 KiB = 256 MiB`, bounded further by `VESPER_BVH_MAX_MB`).
-const FAULTS_ACTIVE_DEFAULT: usize = 4096;
+/// (`2048 * 64 KiB = 128 MiB`, bounded further by `VESPER_BVH_MAX_MB`).
+const FAULTS_ACTIVE_DEFAULT: usize = FAULTS_ALL;
 
 /// Whether retired fault-mapped BVH pages credit back `self.faulted` so HW RT
 /// never permanently stops mapping pages after long gameplay sessions
@@ -160,17 +160,17 @@ fn rt_fault_rolling() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_RT_FAULT_ROLLING").is_none_or(|v| v != "0"))
 }
 
-/// Whether `named_in_upload` reads each referenced BLAS header and pre-maps its
-/// full committed page span instead of only page 0 (`VESPER_BLAS_PREMAP_FULL=0`
-/// reverts to page 0 only).
+/// Whether `named_in_upload` reads each newly seen referenced BLAS header and
+/// pre-maps its full committed page span instead of only page 0
+/// (`VESPER_BLAS_PREMAP_FULL=1` enables; off by default to avoid BVH arena bloat).
 fn blas_premap_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_BLAS_PREMAP_FULL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_BLAS_PREMAP_FULL").is_some_and(|v| v == "1"))
 }
 
 /// Cap on fault-mapped pages (`VESPER_BVH_FAULTS_ALL`, falling back to
 /// `VESPER_MEMORY_FAULTS_ALL`). With rolling reclaim credit active (default),
-/// this bounds simultaneously active faulted pages (`4096` = 256 MiB); with
+/// this bounds simultaneously active faulted pages (`2048` = 128 MiB); with
 /// `VESPER_RT_FAULT_ROLLING=0`, it acts as the legacy lifetime cap (`2048`).
 fn faults_all() -> usize {
     static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1239,28 +1239,30 @@ impl Memory {
                     continue;
                 }
                 last_page = page;
-                let mut end = page;
-                if seen.insert(page) && self.map(page) {
-                    end = page + 1;
-                }
-                if premap_full && crate::texture::committed(word as *const u8, 8) {
-                    let mut header = [0u8; 8];
-                    crate::host::copy_mapped(header.as_mut_ptr(), word as *const u8, 8, false);
-                    if let Some(blas_len) = blas_premap_len(u64::from_le_bytes(header)) {
-                        let last = (word.saturating_add(blas_len) - 1) / PAGE;
-                        for p in (page + 1)..=last {
-                            if !seen.insert(p) {
-                                continue;
+                if seen.insert(page) {
+                    let mut end = page;
+                    if self.map(page) {
+                        end = page + 1;
+                    }
+                    if premap_full && crate::texture::committed(word as *const u8, 8) {
+                        let mut header = [0u8; 8];
+                        crate::host::copy_mapped(header.as_mut_ptr(), word as *const u8, 8, false);
+                        if let Some(blas_len) = blas_premap_len(u64::from_le_bytes(header)) {
+                            let last = (word.saturating_add(blas_len) - 1) / PAGE;
+                            for p in (page + 1)..=last {
+                                if !seen.insert(p) {
+                                    continue;
+                                }
+                                if !self.map(p) {
+                                    break;
+                                }
+                                end = end.max(p + 1);
                             }
-                            if !self.map(p) {
-                                break;
-                            }
-                            end = end.max(p + 1);
                         }
                     }
-                }
-                if end > page {
-                    self.bring(page, end);
+                    if end > page {
+                        self.bring(page, end);
+                    }
                 }
             }
         }
@@ -1616,6 +1618,34 @@ fn blas_premap_len(header: u64) -> Option<u64> {
         .then_some(len)
 }
 
+/// Scans shader root constants for candidate 40-bit title addresses:
+/// - A 4-byte-aligned 64-bit `(lo, hi)` pair (`lo >= 0x1_0000`, `lo & 3 == 0`,
+///   `hi in 1..=0x1F`). `visit(at, true)` returns `true` if `at` resolves to a
+///   mapped title page so the low dword is not also misread as a shifted pointer.
+/// - For builder dispatches (`builds`), a 256-byte-shifted single dword
+///   (`c << 8`, `c in 0x0100_0000..0x2000_0000`) via `visit(at, false)` when not
+///   already consumed as the low dword of a mapped 64-bit pair.
+fn scan_constant_addresses(
+    constants: &[u32],
+    builds: bool,
+    mut visit: impl FnMut(u64, bool) -> bool,
+) {
+    for (i, &c) in constants.iter().enumerate() {
+        let mut paired = false;
+        if let Some(&high) = constants.get(i + 1)
+            && (1..=0x1F).contains(&high)
+            && c >= 0x1_0000
+            && c & 3 == 0
+        {
+            let at = u64::from(c) | (u64::from(high) << 32);
+            paired = visit(at, true);
+        }
+        if !paired && builds && (0x0100_0000..0x2000_0000).contains(&c) {
+            let _ = visit(u64::from(c) << 8, false);
+        }
+    }
+}
+
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
 /// differ. How many.
 #[cfg(test)]
@@ -1667,7 +1697,7 @@ pub(crate) fn ready(
         if !dir_ptr.is_null() {
             let constants_ok = constants.windows(2).all(|w| {
                 let (c, high) = (w[0], w[1]);
-                if (1..=0x1F).contains(&high) && c >= 0x1_0000 {
+                if (1..=0x1F).contains(&high) && c >= 0x1_0000 && c & 3 == 0 {
                     let at = u64::from(c) | (u64::from(high) << 32);
                     let page = at / PAGE;
                     list.used(usize::MAX - (1 << 26) - page as usize)
@@ -1748,24 +1778,13 @@ pub(crate) fn ready(
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0x1F).contains(&high)
-            && c >= 0x1_0000
-        {
-            let at = u64::from(c) | u64::from(high) << 32;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
+    scan_constant_addresses(constants, builds, |at, is_pair| {
+        if named(1, at) {
+            m.ready(at, 1);
         }
-        if builds && (0x0100_0000..0x2000_0000).contains(&c) {
-            let at = u64::from(c) << 8;
-            if named(1, at) {
-                m.ready(at, 1);
-            }
-        }
-    }
-    let mut came = [held(m) - before, 0, 0, 0];
+        is_pair && m.copy_of(at / PAGE).is_some()
+    });
+    let mut came = [held(m).saturating_sub(before), 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
@@ -2207,5 +2226,91 @@ mod tests {
         assert_eq!(blas_premap_len(hdr(0x8002_0007, 64)), None);
         assert_eq!(blas_premap_len(hdr(0x8002_0006, 0)), None);
         assert_eq!(blas_premap_len(hdr(0x8002_0006, 1 << 20)), None);
+    }
+
+    #[test]
+    fn scan_constant_addresses_skips_shift8_on_paired_low_dword_and_rejects_unaligned() {
+        let mut pairs = Vec::new();
+        let mut shifts = Vec::new();
+        // Paired 64-bit pointer `(0x0d23_24b0, 0x10)` resolves to a mapped page:
+        // must NOT also emit `0x0d23_24b0 << 8 = 0xd_2324_b000`.
+        scan_constant_addresses(
+            &[0x0000_0000, 0x0d23_24b0, 0x0000_0010, 0x0000_0008],
+            true,
+            |at, is_pair| {
+                if is_pair {
+                    pairs.push(at);
+                    at == 0x10_0d23_24b0
+                } else {
+                    shifts.push(at);
+                    false
+                }
+            },
+        );
+        assert_eq!(pairs, vec![0x10_0d23_24b0]);
+        assert!(shifts.is_empty(), "paired low dword must not trigger shift8: {shifts:#x?}");
+
+        // Unaligned values (`c & 3 != 0`) before a small integer (`0xd`) are rejected.
+        pairs.clear();
+        shifts.clear();
+        scan_constant_addresses(
+            &[0x0001_0a5e, 0x0000_000d, 0xffff_ffff, 0x0000_000d],
+            true,
+            |at, is_pair| {
+                if is_pair {
+                    pairs.push(at);
+                    true
+                } else {
+                    shifts.push(at);
+                    false
+                }
+            },
+        );
+        assert!(pairs.is_empty(), "unaligned pairs must be rejected: {pairs:#x?}");
+        assert!(shifts.is_empty());
+
+        // Aligned real `(lo, hi)` pair `(0x1a34_0f70, 0xd)` emits cleanly without shift8.
+        pairs.clear();
+        shifts.clear();
+        scan_constant_addresses(&[0x1a34_0f70, 0x0000_000d], true, |at, is_pair| {
+            if is_pair {
+                pairs.push(at);
+                true
+            } else {
+                shifts.push(at);
+                false
+            }
+        });
+        assert_eq!(pairs, vec![0xd_1a34_0f70]);
+        assert!(shifts.is_empty());
+
+        // Standalone shift8 dword followed by 0 or an unmapped small integer emits `c << 8`
+        // only when `builds == true`.
+        pairs.clear();
+        shifts.clear();
+        scan_constant_addresses(
+            &[0x0d70_2900, 0x0000_0000, 0x0d71_0000, 0x0000_0002],
+            true,
+            |at, is_pair| {
+                if is_pair {
+                    pairs.push(at);
+                    false
+                } else {
+                    shifts.push(at);
+                    false
+                }
+            },
+        );
+        assert_eq!(pairs, vec![0x2_0d71_0000]);
+        assert_eq!(shifts, vec![0xd_7029_0000, 0xd_7100_0000]);
+
+        shifts.clear();
+        scan_constant_addresses(&[0x0d70_2900, 0], false, |at, is_pair| {
+            if !is_pair {
+                shifts.push(at);
+            }
+            false
+        });
+        assert!(shifts.is_empty(), "non-build dispatches must not emit shift8");
     }
 }

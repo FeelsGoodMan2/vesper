@@ -140,6 +140,14 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+/// Allows recycled (rested & GPU-fence-retired) `NON_RT_DS_TEXTURES` pool pieces
+/// on the async upload-ahead path by default (`VESPER_AHEAD_REUSED=0` restricts
+/// upload-ahead to virgin-only pieces).
+fn allow_reused_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_AHEAD_REUSED").is_none_or(|v| v != "0"))
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     workers()?;
     let turned_down = || {
@@ -161,9 +169,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         // Only virgin (never-before-used) pooled pieces may upload on the async
-        // COPY queue: recycled pieces require a Direct-queue ALIASING barrier
-        // before their first upload (`host.rs` prelude).
-        || !crate::pool::fresh_unreused(&copy.texture)
+        // COPY queue by default; `VESPER_AHEAD_REUSED=1` permits recycled pieces
+        // that have already completed their safety rest and GPU submission fence.
+        || !(if allow_reused_ahead() {
+            crate::pool::fresh(&copy.texture)
+        } else {
+            crate::pool::fresh_unreused(&copy.texture)
+        })
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {
@@ -331,11 +343,8 @@ impl Worker {
             for job in &jobs {
                 job.staging.refresh();
             }
-            let (ready, empty): (Vec<Arc<Job>>, Vec<Arc<Job>>) = if super::guard_zero_flips() {
-                jobs.into_iter().partition(|job| job.staging.is_populated())
-            } else {
-                (jobs, Vec::new())
-            };
+            let (ready, empty): (Vec<Arc<Job>>, Vec<Arc<Job>>) =
+                jobs.into_iter().partition(|job| job.staging.is_populated());
             if !empty.is_empty() {
                 abort_batch(empty);
             }

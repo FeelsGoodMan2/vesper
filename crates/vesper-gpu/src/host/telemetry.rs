@@ -20,6 +20,10 @@ const GAMEPLAY_STREAK_MIN: u32 = 20;
 const GAMEPLAY_STREAK_AFTER_TITLE_LOAD_MIN: u32 = 20;
 /// Consecutive low-draw frames required to treat the session as paused / in a menu.
 pub(crate) const MENU_PAUSE_STREAK_MIN: u32 = 6;
+/// Consecutive low-draw frames required to reset the initial gameplay-latch
+/// streak (tolerates 1-2 isolated 0-draw frames from `VESPER_ASYNC_PRESENT=1`
+/// sawtooth cadence while still resetting on menus/loading screens).
+const GAMEPLAY_LATCH_RESET_LOW_MIN: u32 = 3;
 /// Consecutive high-draw frames required to resume active 3D gameplay after a menu pause.
 const GAMEPLAY_RESUME_STREAK_MIN: u32 = 6;
 
@@ -70,10 +74,13 @@ pub(crate) fn take_bench_shot() -> Option<PathBuf> {
 
 struct BenchShotJob {
     path: PathBuf,
-    w: u32,
-    h: u32,
-    raw: Vec<u8>,
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 }
+
+// SAFETY: `ID3D12Resource` is COM free-threaded and its GPU copy fence has
+// already completed before the job is queued onto `vesper-bench-shot`.
+unsafe impl Send for BenchShotJob {}
 
 static BENCH_SHOT_TX: OnceLock<Option<mpsc::Sender<BenchShotJob>>> = OnceLock::new();
 
@@ -85,13 +92,15 @@ fn bench_shot_sender() -> Option<&'static mpsc::Sender<BenchShotJob>> {
                 .name("vesper-bench-shot".into())
                 .spawn(move || {
                     for job in rx {
-                        if let Some(parent) = job.path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let png = encode_bench_png(job.w, job.h, &job.raw);
-                        match std::fs::write(&job.path, png) {
-                            Ok(()) => tracing::info!(path = %job.path.display(), "bench screenshot saved"),
-                            Err(e) => tracing::warn!(error = %e, path = %job.path.display(), "bench screenshot write failed"),
+                        if let Some((w, h, raw)) = readback_to_rgb(&job.buffer, &job.footprint) {
+                            if let Some(parent) = job.path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let png = encode_bench_png(w, h, &raw);
+                            match std::fs::write(&job.path, png) {
+                                Ok(()) => tracing::info!(path = %job.path.display(), "bench screenshot saved"),
+                                Err(e) => tracing::warn!(error = %e, path = %job.path.display(), "bench screenshot write failed"),
+                            }
                         }
                         BENCH_SHOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -257,12 +266,12 @@ fn encode_bench_png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
     png
 }
 
-/// Map a completed readback buffer and save a half-res PNG asynchronously.
-pub(crate) fn save_bench_shot_png(
-    path: PathBuf,
+/// Map a completed readback buffer on the background worker thread and convert
+/// it to a half-res raw PNG scanline buffer (`0` filter byte + RGB rows).
+fn readback_to_rgb(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: &windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-) {
+) -> Option<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     let f = footprint.Footprint;
@@ -272,10 +281,10 @@ pub(crate) fn save_bench_shot_png(
     let pitch = f.RowPitch as usize;
 
     let mut data = std::ptr::null_mut();
-    // SAFETY: caller waited for the GPU copy to complete before mapping.
+    // SAFETY: caller waited for the GPU copy to complete before queueing.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
+            return None;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
         let mut raw = Vec::with_capacity((out_w * 3 + 1) * out_h);
@@ -316,27 +325,35 @@ pub(crate) fn save_bench_shot_png(
                     other => {
                         tracing::warn!(format = other.0, "bench shot skipped: unsupported format");
                         buffer.Unmap(0, None);
-                        return;
+                        return None;
                     }
                 };
                 raw.extend_from_slice(&rgb);
             }
         }
         buffer.Unmap(0, None);
+        Some((out_w as u32, out_h as u32, raw))
+    }
+}
 
-        if let Some(tx) = bench_shot_sender() {
-            BENCH_SHOT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-            if tx
-                .send(BenchShotJob {
-                    path,
-                    w: out_w as u32,
-                    h: out_h as u32,
-                    raw,
-                })
-                .is_err()
-            {
-                BENCH_SHOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-            }
+/// Hand a completed GPU readback buffer to the background PNG encoder thread
+/// (zero CPU `Map`/downsample cost on the presenting thread).
+pub(crate) fn save_bench_shot_png(
+    path: PathBuf,
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    if let Some(tx) = bench_shot_sender() {
+        BENCH_SHOT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        if tx
+            .send(BenchShotJob {
+                path,
+                buffer,
+                footprint,
+            })
+            .is_err()
+        {
+            BENCH_SHOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -374,6 +391,7 @@ fn step_gameplay_detector_with_min(
     now: Instant,
     last_total: &AtomicU64,
     streak: &AtomicU32,
+    low_streak: &AtomicU32,
     in_gameplay: &AtomicBool,
     started_at: &OnceLock<Instant>,
     streak_min: u32,
@@ -385,6 +403,7 @@ fn step_gameplay_detector_with_min(
     let prev = last_total.swap(draws_total, Ordering::AcqRel);
     if title_loading_active {
         streak.store(0, Ordering::Release);
+        low_streak.store(0, Ordering::Release);
         return false;
     }
     if prev == u64::MAX {
@@ -392,11 +411,12 @@ fn step_gameplay_detector_with_min(
     }
     let delta = draws_total.saturating_sub(prev);
     if delta >= GAMEPLAY_DRAWS_MIN {
+        low_streak.store(0, Ordering::Release);
         if streak.fetch_add(1, Ordering::AcqRel) + 1 >= streak_min {
             started_at.get_or_init(|| now);
             return !in_gameplay.swap(true, Ordering::AcqRel);
         }
-    } else {
+    } else if low_streak.fetch_add(1, Ordering::AcqRel) + 1 >= GAMEPLAY_LATCH_RESET_LOW_MIN {
         streak.store(0, Ordering::Release);
     }
     false
@@ -404,11 +424,13 @@ fn step_gameplay_detector_with_min(
 
 #[cfg(test)]
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn step_gameplay_detector(
     draws_total: u64,
     now: Instant,
     last_total: &AtomicU64,
     streak: &AtomicU32,
+    low_streak: &AtomicU32,
     in_gameplay: &AtomicBool,
     started_at: &OnceLock<Instant>,
 ) -> bool {
@@ -417,6 +439,7 @@ fn step_gameplay_detector(
         now,
         last_total,
         streak,
+        low_streak,
         in_gameplay,
         started_at,
         GAMEPLAY_STREAK_MIN,
@@ -513,6 +536,7 @@ fn observe_gameplay_draws(draws_total: u64) {
         now,
         &LAST_DRAWS_TOTAL,
         &GAMEPLAY_STREAK,
+        &LOW_DRAWS_STREAK,
         &IN_GAMEPLAY,
         &GAMEPLAY_START,
         streak_min,
@@ -1318,39 +1342,75 @@ mod tests {
     fn gameplay_detector_latches_only_after_sustained_3d_draws() {
         let last = AtomicU64::new(u64::MAX);
         let streak = AtomicU32::new(0);
+        let low = AtomicU32::new(0);
         let active = AtomicBool::new(false);
         let started = OnceLock::new();
         let t0 = Instant::now();
         let mut total = 100u64;
 
         // First frame only initializes `last`; low-draw menu frames never latch.
-        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
         for _ in 0..30 {
             total += 25;
-            assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
         }
         assert!(!active.load(Ordering::Acquire));
 
-        // 19 high-draw frames followed by 1 menu frame resets streak.
+        // 19 high-draw frames followed by 1-2 isolated low-draw frames preserves streak,
+        // while `GAMEPLAY_LATCH_RESET_LOW_MIN` (3) consecutive low-draw menu frames reset it.
         for _ in 0..(GAMEPLAY_STREAK_MIN - 1) {
             total += GAMEPLAY_DRAWS_MIN;
-            assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
+        }
+        for _ in 0..(GAMEPLAY_LATCH_RESET_LOW_MIN - 1) {
+            total += 10;
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
+            assert_eq!(streak.load(Ordering::Acquire), GAMEPLAY_STREAK_MIN - 1);
         }
         total += 10;
-        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
         assert_eq!(streak.load(Ordering::Acquire), 0);
 
         // 20 consecutive high-draw frames latches once and records start timestamp.
         for i in 1..=GAMEPLAY_STREAK_MIN {
             total += GAMEPLAY_DRAWS_MIN + 500;
-            let transitioned = step_gameplay_detector(total, t0, &last, &streak, &active, &started);
+            let transitioned = step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started);
             assert_eq!(transitioned, i == GAMEPLAY_STREAK_MIN);
         }
         assert!(active.load(Ordering::Acquire));
         assert!(started.get().is_some());
         // Subsequent high-draw frames do not re-trigger transition.
         total += 5000;
-        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
+    }
+
+    #[test]
+    fn gameplay_detector_latches_under_async_present_sawtooth() {
+        let last = AtomicU64::new(u64::MAX);
+        let streak = AtomicU32::new(0);
+        let low = AtomicU32::new(0);
+        let active = AtomicBool::new(false);
+        let started = OnceLock::new();
+        let t0 = Instant::now();
+        let mut total = 0u64;
+
+        // Seed baseline frame.
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
+
+        // Alternating 3D gameplay frames and 0/1-draw async-present sawtooth frames
+        // must still latch once `GAMEPLAY_STREAK_MIN` 3D frames have been presented.
+        let mut latched = false;
+        for i in 0..GAMEPLAY_STREAK_MIN {
+            total += 11_550;
+            if step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started) {
+                assert_eq!(i + 1, GAMEPLAY_STREAK_MIN);
+                latched = true;
+            }
+            total += u64::from(i % 2);
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &low, &active, &started));
+        }
+        assert!(latched);
+        assert!(active.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1367,7 +1427,7 @@ mod tests {
         let step = |draws: u64, total: &mut u64| {
             *total += draws;
             if !in_gp.load(Ordering::Acquire) {
-                if step_gameplay_detector(*total, t0, &last, &streak, &in_gp, &started) {
+                if step_gameplay_detector(*total, t0, &last, &streak, &low, &in_gp, &started) {
                     active_now.store(true, Ordering::Release);
                     low.store(0, Ordering::Release);
                     streak.store(0, Ordering::Release);
@@ -1422,6 +1482,7 @@ mod tests {
     fn title_loading_screen_blocks_early_gameplay_latch_even_with_heavy_3d_draws() {
         let last = AtomicU64::new(u64::MAX);
         let streak = AtomicU32::new(0);
+        let low = AtomicU32::new(0);
         let in_gp = AtomicBool::new(false);
         let started = OnceLock::new();
         let t0 = Instant::now();
@@ -1433,6 +1494,7 @@ mod tests {
             t0,
             &last,
             &streak,
+            &low,
             &in_gp,
             &started,
             GAMEPLAY_STREAK_AFTER_TITLE_LOAD_MIN,
@@ -1448,6 +1510,7 @@ mod tests {
                 t0,
                 &last,
                 &streak,
+                &low,
                 &in_gp,
                 &started,
                 GAMEPLAY_STREAK_AFTER_TITLE_LOAD_MIN,
@@ -1464,6 +1527,7 @@ mod tests {
                 t0,
                 &last,
                 &streak,
+                &low,
                 &in_gp,
                 &started,
                 GAMEPLAY_STREAK_AFTER_TITLE_LOAD_MIN,

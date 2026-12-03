@@ -111,10 +111,11 @@ pub(crate) struct Staging {
 }
 
 /// Whether unpopulated/skipped texture uploads are blocked from copying zeros
-/// or flipping descriptor slots (`VESPER_GUARD_ZERO_FLIPS=0` disables).
+/// or flipping late-shown descriptor slots (`VESPER_GUARD_ZERO_FLIPS=1` enables;
+/// off by default; mip-upgrade flips remain guarded unconditionally).
 pub(crate) fn guard_zero_flips() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_GUARD_ZERO_FLIPS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_GUARD_ZERO_FLIPS").is_some_and(|v| v == "1"))
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -1783,7 +1784,7 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 && !read.iter().all(|&b| b == 0) {
+            if got != 0 && (!guard_zero_flips() || !fingerprint_and_zero(read).1) {
                 let had_prev = last.hash.is_some();
                 last.hash = Some(digest(read));
                 let sub_mask = self.changed_subs_by_hash(read, last, had_prev);
@@ -1933,8 +1934,11 @@ impl Staging {
                 }
                 last.gpu_seeded = true;
             }
-            self.detiled_print.store(fingerprint_bytes(tiled), std::sync::atomic::Ordering::Release);
-            self.detiled_zero.store(tiled.iter().all(|&b| b == 0), std::sync::atomic::Ordering::Release);
+            if guard_zero_flips() {
+                let (fp, all_zero) = fingerprint_and_zero(tiled);
+                self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
+                self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);
+            }
             self.populated.store(true, std::sync::atomic::Ordering::Release);
             self.dirty_subs
                 .fetch_or(sub_mask & all, std::sync::atomic::Ordering::Release);
@@ -1969,8 +1973,11 @@ impl Staging {
         }
         // Publish dirty only after `detiled` and every texel in `self.data`
         // have been written so a prelude upload never reads half-detiled bytes.
-        self.detiled_print.store(fingerprint_bytes(tiled), std::sync::atomic::Ordering::Release);
-        self.detiled_zero.store(tiled.iter().all(|&b| b == 0), std::sync::atomic::Ordering::Release);
+        if guard_zero_flips() {
+            let (fp, all_zero) = fingerprint_and_zero(tiled);
+            self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
+            self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);
+        }
         self.populated.store(true, std::sync::atomic::Ordering::Release);
         self.dirty_subs
             .fetch_or(sub_mask & all, std::sync::atomic::Ordering::Release);
@@ -1997,12 +2004,16 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 
 /// Fingerprint of an in-memory byte slice matching [`fingerprint`]'s exact
 /// window layout, never 0.
-pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fingerprint_and_zero(bytes: &[u8]) -> (u64, bool) {
     const WINDOW: usize = 16 << 10;
     let len = bytes.len();
     let mut print = 0u128;
+    let mut all_zero = true;
     let mut mix = |slice: &[u8]| {
         print = print.rotate_left(37) ^ digest(slice).0;
+        if all_zero && slice.iter().any(|&b| b != 0) {
+            all_zero = false;
+        }
     };
     if len <= 3 * WINDOW {
         mix(bytes);
@@ -2013,7 +2024,12 @@ pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> u64 {
         mix(&bytes[len - WINDOW..]);
     }
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    (u64::from_le_bytes(first) | 1, all_zero)
+}
+
+#[cfg(test)]
+pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    fingerprint_and_zero(bytes).0
 }
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
@@ -2613,6 +2629,21 @@ mod prelude_upload_tests {
             let from_addr = super::fingerprint(buf.as_ptr() as u64, len as u64);
             assert_ne!(from_slice, 0);
             assert_eq!(from_slice, from_addr, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_and_zero_checks_sampled_windows_only() {
+        for len in [128usize, 48 * 1024, 256 * 1024] {
+            let mut buf = vec![0u8; len];
+            let (fp_z, is_z) = super::fingerprint_and_zero(&buf);
+            assert!(is_z, "expected all-zero at len={len}");
+            assert_eq!(fp_z, super::fingerprint_bytes(&buf));
+
+            buf[len - 1] = 1;
+            let (fp_nz, is_nz) = super::fingerprint_and_zero(&buf);
+            assert!(!is_nz, "expected non-zero tail at len={len}");
+            assert_eq!(fp_nz, super::fingerprint_bytes(&buf));
         }
     }
 

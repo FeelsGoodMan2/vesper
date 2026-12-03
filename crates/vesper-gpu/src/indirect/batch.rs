@@ -325,7 +325,7 @@ pub(super) fn record_with_sources(
 ) {
     if super::enhanced_clamp_list(list).is_some() {
         let budget_res = list.budget_resource();
-        let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 2] =
+        let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
             std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
         let mut len = 0usize;
         for &res in source_resources {
@@ -348,16 +348,6 @@ pub(super) fn record_with_sources(
             }
             len += 1;
         }
-        if let Some(budget_res) = budget_res {
-            src_barriers[len] = super::enhanced_buffer_barrier(
-                budget_res,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            );
-            len += 1;
-        }
         if before != D3D12_RESOURCE_STATE_COMMON {
             src_barriers[len] = super::enhanced_buffer_barrier(
                 dst,
@@ -368,31 +358,22 @@ pub(super) fn record_with_sources(
             );
             len += 1;
         }
-        let mut post_buf: [D3D12_BUFFER_BARRIER; 2] = std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
-        post_buf[0] = super::enhanced_buffer_barrier(
+        let post_buf = [super::enhanced_buffer_barrier(
             dst,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-        );
-        let mut post_len = 1;
-        if let Some(budget_res) = budget_res {
-            post_buf[post_len] = super::enhanced_buffer_barrier(
-                budget_res,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            );
-            post_len += 1;
-        }
-        // SAFETY: open host list and live resources.
+        )];
+        // SAFETY: open host list and live resources. `budget_res` (`card_budget`)
+        // is managed via legacy `ResourceBarrier` transitions in `HostList`, so
+        // synchronize it with a spec-legal legacy UAV barrier instead of mixing
+        // Enhanced `Barrier` on a non-`COMMON` resource.
         unsafe {
-            if len > 0
-                && !list.list.enhanced_buffers(&src_barriers[..len])
-                && let Some(budget_res) = budget_res
-            {
+            if len > 0 {
+                list.list.enhanced_buffers(&src_barriers[..len]);
+            }
+            if let Some(budget_res) = budget_res {
                 list.list.barriers(&[super::uav_barrier_for(budget_res)]);
             }
             let l = list.list.raw_state();
@@ -406,11 +387,7 @@ pub(super) fn record_with_sources(
             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
             list.list.Dispatch(JOBS.div_ceil(64), 1, 1);
             list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [JOBS.div_ceil(64), 1, 1], &[]);
-            if !list.list.enhanced_buffers(&post_buf[..post_len])
-                && let Some(budget_res) = budget_res
-            {
-                list.list.barriers(&[super::uav_barrier_for(budget_res)]);
-            }
+            list.list.enhanced_buffers(&post_buf);
         }
         return;
     }

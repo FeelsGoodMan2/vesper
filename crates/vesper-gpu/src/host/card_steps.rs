@@ -929,10 +929,10 @@ impl Taken {
 
 /// Whether card steps refuse submissions where a `Step::Placed` reads
 /// flight-written memory on the CPU or a CPU step reads a `Step::Placed`
-/// destination before landing (`VESPER_PLACED_SOURCE_GUARD=0` disables).
+/// destination before landing (`VESPER_PLACED_SOURCE_GUARD=1` enables; off by default).
 fn placed_source_guard() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_PLACED_SOURCE_GUARD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_PLACED_SOURCE_GUARD").is_some_and(|v| v == "1"))
 }
 
 /// True if any placed buffer copy in `runs` reads flight-written memory on the

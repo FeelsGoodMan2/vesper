@@ -8,17 +8,18 @@
 //! handoff queue attaches them to the very next submission entering
 //! `Host::submit` without ever stalling `vesper-submit` on view scans.
 //!
-//! Controlled by `VESPER_ORDERED_HEAP_REFRESH=0` (enabled by default).
+//! Controlled by `VESPER_ORDERED_HEAP_REFRESH=1` (opt-in; off by default so
+//! parallel buffer refreshes do not serialize onto `runs[0]`).
 
 use std::sync::{Mutex, OnceLock};
 
 use super::aside::Refresh;
 
 /// Whether bindless heap buffer refreshes are routed in submission order
-/// (`VESPER_ORDERED_HEAP_REFRESH=0` disables).
+/// (`VESPER_ORDERED_HEAP_REFRESH=1` enables; off by default).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_ORDERED_HEAP_REFRESH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_ORDERED_HEAP_REFRESH").is_some_and(|v| v == "1"))
 }
 
 struct Queue<R> {
