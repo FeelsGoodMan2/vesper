@@ -3138,20 +3138,22 @@ impl State {
         if crate::host::refresh_order::enabled() {
             if crate::host::aside::on() {
                 let heap_id = heap.id;
-                let coming = crate::host::aside::begin(move || {
-                    crate::descriptor::with_heap(heap_id, |heap| {
-                        // The list retains the original stride buffer. A newly
-                        // allocated heap at the same CPU address has another one.
+                // Run the scan on the background `aside` thread and hand the
+                // finished ranges into `refresh_order` so the first submission
+                // after completion picks them up non-blockingly, while `list`
+                // still awaits completion on its own recording thread at close.
+                list.refreshes_coming(move || {
+                    let found = crate::descriptor::with_heap(heap_id, |heap| {
                         heap.host()
                             .filter(|h| !per_heap || h.strides_gpu() == Some(gpu))
                             .map(|h| heap_buffer_pass(heap, h, frame))
                     })
                         .flatten()
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    crate::host::refresh_order::enqueue_ready(found);
+                    Vec::new()
                 });
-                crate::host::refresh_order::enqueue_coming(coming);
             } else {
-                let _refresh_guard = crate::host::refresh_order::enter_pass();
                 crate::host::refresh_order::enqueue_ready(heap_buffer_pass(heap, host, frame));
             }
         } else if crate::host::aside::on() {
@@ -3425,8 +3427,8 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let _order_guard = crate::texture::submit_order::enter_pass();
         let baking = crate::texture::BAKING.get();
+        let _order_guard = crate::texture::submit_order::enter_pass(baking);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         let on_time = due.len();
         // During a bake, prioritize freshly remapped (`frame+1`) and `recheck`
@@ -6602,25 +6604,26 @@ fn look_ms() -> Option<u64> {
 
 /// Per-5-second rolling VRAM headroom strictly for brand-new (never-uploaded)
 /// textures when VRAM sits above the soft line (`VESPER_TEXTURE_FIRST_UPLOAD_MB`,
-/// default `128` MiB; `0` disables). Bounded by a hard 94% VRAM ceiling so
-/// WDDM eviction never thrashes.
+/// default `0` off so the configured VRAM soft line stays balanced; opt-in on
+/// tight VRAM cards). Bounded by a hard 94% VRAM ceiling so WDDM eviction never
+/// thrashes.
 fn first_upload_reserve_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
         std::env::var("VESPER_TEXTURE_FIRST_UPLOAD_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(128)
+            .unwrap_or(0)
             .saturating_mul(1 << 20)
     })
 }
 
-/// Whether texture pass catchup stays active while VRAM is at the soft line so
-/// resident updates and eviction of away slots drain faster
-/// (`VESPER_TEXTURE_CATCHUP_FULL=0` disables).
+/// Whether texture pass catchup stays active while VRAM is at the soft line
+/// (`VESPER_TEXTURE_CATCHUP_FULL=1` enables; off by default so full-card frames
+/// do not inflate upload traffic or working set).
 fn catchup_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_TEXTURE_CATCHUP_FULL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_TEXTURE_CATCHUP_FULL").is_some_and(|v| v == "1"))
 }
 
 struct FirstUploadWindow {

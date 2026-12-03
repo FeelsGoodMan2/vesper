@@ -34,7 +34,7 @@ fn wait_budget() -> Duration {
         std::env::var("VESPER_UPLOAD_ORDER_WAIT_US")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(50_000)
+            .unwrap_or(8_000)
     });
     Duration::from_micros(us)
 }
@@ -151,8 +151,10 @@ impl Drop for PassGuard {
 }
 
 /// Enters a submission-ordered texture upload pass on the current thread.
-/// When disabled (`VESPER_ORDERED_UPLOADS=0`), returns an inert guard.
-pub(crate) fn enter_pass() -> PassGuard {
+/// Only `baking` passes register an epoch wait barrier so `Host::submit`
+/// never stalls behind regular streaming passes (`0.00 ms` overhead) while
+/// still draining queued uploads in strict submission order.
+pub(crate) fn enter_pass(baking: bool) -> PassGuard {
     let prev_routing = ROUTING.get();
     if !enabled() {
         return PassGuard {
@@ -160,10 +162,10 @@ pub(crate) fn enter_pass() -> PassGuard {
             prev_routing,
         };
     }
-    let ep = CHANNEL.enter();
+    let epoch = baking.then(|| CHANNEL.enter());
     ROUTING.set(true);
     PassGuard {
-        epoch: Some(ep),
+        epoch,
         prev_routing,
     }
 }
@@ -256,10 +258,10 @@ mod tests {
     fn nested_pass_guard_restores_routing_flag() {
         assert!(!routing());
         {
-            let _outer = enter_pass();
+            let _outer = enter_pass(false);
             assert_eq!(routing(), enabled());
             {
-                let _inner = enter_pass();
+                let _inner = enter_pass(true);
                 assert_eq!(routing(), enabled());
             }
             assert_eq!(routing(), enabled());
