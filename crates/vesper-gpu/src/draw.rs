@@ -1211,6 +1211,11 @@ impl BufferSweep {
         }
     }
 
+    pub(crate) fn clear_slot(&mut self, slot: u32) {
+        self.parts.set(slot, None);
+        self.set_key(slot, 0);
+    }
+
     fn spans(&mut self) -> (crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) {
         self.parts.spans()
     }
@@ -1595,6 +1600,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in host.take_pending_sweep_clears() {
+        if host.is_unmade(slot) {
+            kept.clear_slot(slot);
+        }
+    }
     let changed = host.buffer_changes();
     let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
     let slots = if all {

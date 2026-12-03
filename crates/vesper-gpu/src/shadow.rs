@@ -478,6 +478,10 @@ pub(crate) struct Shadow {
     /// Pinned for CPU readback (e.g., BVH compacted-size scratch buffers);
     /// never promoted to `gpu_only_skip`.
     readback_pinned: std::sync::atomic::AtomicBool,
+    /// Marked by `evict_unmapped` when overlapping title memory was unmapped so
+    /// `let_go_idle` reclaims this shadow promptly once deferred `RETIRED` COM
+    /// references finish draining. Cleared if handed out again.
+    unmapped: std::sync::atomic::AtomicBool,
     /// Cached [`XMEM_GEN`] for [`Shadow::xmem_pool`].
     xmem_gen: AtomicU64,
     /// Cached GDKX pool classification bits (`XMEM_BIT_*`) for `self.start`.
@@ -4064,34 +4068,43 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
-        }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
-        let mut pinned_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut pinned_bytes = 0u64;
-        for (&key, s) in map.iter() {
-            let used = s.used.load(Ordering::Relaxed);
-            let id = Arc::as_ptr(s) as usize;
-            if Arc::strong_count(s) == 1
-                && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                && crate::host::references(&s.buffer) == 1
-            {
-                eligible.push((used, key, id, s.len));
-            } else if s.place.is_none() && pinned_seen.insert(id) {
-                pinned_bytes = pinned_bytes.saturating_add(s.len);
-            }
-        }
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+            Vec::new()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            window_victims(&entries, keep.saturating_sub(pinned_bytes))
-        };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+            let mut fast_keys: Vec<(u64, u64)> = Vec::new();
+            let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
+            let mut pinned_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut pinned_bytes = 0u64;
+            for (&key, s) in map.iter() {
+                let used = s.used.load(Ordering::Relaxed);
+                let id = Arc::as_ptr(s) as usize;
+                let unreferenced = Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
+                if unreferenced
+                    && s.unmapped.load(Ordering::Relaxed)
+                    && crate::host::long_ago(used, 500, 2)
+                {
+                    fast_keys.push(key);
+                } else if unreferenced && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                    eligible.push((used, key, id, s.len));
+                } else if s.place.is_none() && pinned_seen.insert(id) {
+                    pinned_bytes = pinned_bytes.saturating_add(s.len);
+                }
+            }
+            eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+            let victims = if keep == u64::MAX {
+                (0..eligible.len()).collect()
+            } else {
+                let entries: Vec<(u64, u64, usize)> = eligible
+                    .iter()
+                    .map(|&(used, _, id, len)| (used, len, id))
+                    .collect();
+                window_victims(&entries, keep.saturating_sub(pinned_bytes))
+            };
+            fast_keys
+                .into_iter()
+                .chain(victims.into_iter().map(|i| eligible[i].1))
+                .filter_map(|k| map.remove(&k))
+                .collect()
+        }
     };
     if !gone.is_empty() {
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -4119,8 +4132,9 @@ pub(crate) fn let_go_idle() {
             for (&key, (s, _)) in map.iter() {
                 let used = s.used.load(Ordering::Relaxed);
                 if Arc::strong_count(s) == 1
-                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && (crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                        || (s.unmapped.load(Ordering::Relaxed) && crate::host::long_ago(used, 500, 2)))
                 {
                     drop_keys.push(key);
                 }
@@ -4140,7 +4154,9 @@ pub(crate) fn let_go_idle() {
 /// Evicts unreferenced loose and exact-view shadow copies whose title-memory
 /// span overlaps any unmapped/freed interval in `ranges` (sorted, disjoint
 /// `[start, end)`), after a brief idle guard so concurrent list recorders
-/// never race eviction.
+/// never race eviction. Overlapping copies that are still temporarily pinned
+/// (e.g. awaiting `RETIRED` COM drain after descriptor unpinning) are flagged
+/// `unmapped = true` so `let_go_idle` reclaims them on the next sweep.
 pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
     const UNMAPPED_EVICT_IDLE_MS: u64 = 500;
     const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 2;
@@ -4154,16 +4170,18 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
         } else {
             let mut keys = Vec::new();
             for (&key, s) in map.iter() {
-                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(
-                        s.used.load(Ordering::Relaxed),
-                        UNMAPPED_EVICT_IDLE_MS,
-                        UNMAPPED_EVICT_IDLE_FRAMES,
-                    )
-                    && crate::host::references(&s.buffer) == 1
-                {
-                    keys.push(key);
+                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len)) {
+                    s.unmapped.store(true, Ordering::Relaxed);
+                    if Arc::strong_count(s) == 1
+                        && crate::host::long_ago(
+                            s.used.load(Ordering::Relaxed),
+                            UNMAPPED_EVICT_IDLE_MS,
+                            UNMAPPED_EVICT_IDLE_FRAMES,
+                        )
+                        && crate::host::references(&s.buffer) == 1
+                    {
+                        keys.push(key);
+                    }
                 }
             }
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
@@ -4177,16 +4195,18 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
         } else {
             let mut keys = Vec::new();
             for (&key, (s, _)) in map.iter() {
-                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(
-                        s.used.load(Ordering::Relaxed),
-                        UNMAPPED_EVICT_IDLE_MS,
-                        UNMAPPED_EVICT_IDLE_FRAMES,
-                    )
-                    && crate::host::references(&s.buffer) == 1
-                {
-                    keys.push(key);
+                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len)) {
+                    s.unmapped.store(true, Ordering::Relaxed);
+                    if Arc::strong_count(s) == 1
+                        && crate::host::long_ago(
+                            s.used.load(Ordering::Relaxed),
+                            UNMAPPED_EVICT_IDLE_MS,
+                            UNMAPPED_EVICT_IDLE_FRAMES,
+                        )
+                        && crate::host::references(&s.buffer) == 1
+                    {
+                        keys.push(key);
+                    }
                 }
             }
             keys.into_iter().filter_map(|k| map.remove(&k).map(|(s, _)| s)).collect()
@@ -4427,6 +4447,7 @@ impl Shadow {
             gpu_only: Mutex::default(),
             gpu_only_skip: Default::default(),
             readback_pinned: Default::default(),
+            unmapped: std::sync::atomic::AtomicBool::new(false),
             xmem_gen: AtomicU64::new(0),
             xmem_pool: AtomicU8::new(0),
             uav_capable: AtomicU8::new(0),
@@ -7659,6 +7680,11 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
     };
     match on_card {
         Some(buffer) => {
+            crate::host::set_residency_priority(
+                &host.device,
+                &buffer,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
             // When `VESPER_SEND_OWN` is on, dirty ranges are copied into the
             // upload ring on the CPU, so back the CPU side with plain zeroed
             // virtual memory instead of pinning gigabytes of D3D12 SHARED GPU memory.
@@ -7756,6 +7782,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     match on_card {
         Some(buffer) => {
+            crate::host::set_residency_priority(
+                &host.device,
+                &buffer,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
             let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
                 Plain::new(len as usize)
             } else {
@@ -7818,6 +7849,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
             shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.unmapped.load(Ordering::Relaxed) {
+            shadow.unmapped.store(false, Ordering::Relaxed);
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -7995,6 +8029,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        if shadow.unmapped.load(Ordering::Relaxed) {
+            shadow.unmapped.store(false, Ordering::Relaxed);
+        }
         return Some(shadow.clone());
     }
     if map.len() >= MANY {

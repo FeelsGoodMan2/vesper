@@ -1275,6 +1275,29 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Unpins title buffer descriptor slots across all shader-visible view heaps
+/// whose memory overlaps `ranges` (sorted, disjoint unmapped `[start, end)`)
+/// and is verified uncommitted, freeing `HostHeap::kept` and queueing
+/// `BufferSweep` clears without blocking recording or submit threads.
+/// Also called with empty `ranges` so incremental multi-sweep scans finish.
+#[cfg(windows)]
+pub(crate) fn evict_unmapped_buffers(ranges: &[(u64, u64)]) -> usize {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(entry.ptr as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            total += host.unmake_unmapped_buffers(ranges);
+        }
+    }
+    total
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap with
 /// unique id `id`, if that heap still exists, the constant buffer view of
 /// `size` bytes of `buffer` at `gpu`.
@@ -1897,6 +1920,48 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// Non-blocking batched view lookup for background sweeps: resolves `CONSTANT`
+/// views lock-free and takes `VIEWS.try_read()` at most once for the whole
+/// chunk. Returns `false` immediately if `VIEWS` is write-locked or contended,
+/// preventing SRWLock reader/writer priority-inversion convoys.
+fn try_view_at_batch(keys: &[(u32, u64)], out: &mut Vec<(u32, u64, View)>) -> bool {
+    out.clear();
+    let mut needs_lock = false;
+    for &(slot, key) in keys {
+        let i = key as u32;
+        let generation = (key >> 32) as u32;
+        if generation >> KIND_SHIFT == CONSTANT {
+            out.push((slot, key, constant_of(i, generation)));
+        } else {
+            needs_lock = true;
+        }
+    }
+    if !needs_lock {
+        return true;
+    }
+    let views = match VIEWS.try_read() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    for &(slot, key) in keys {
+        let i = key as u32;
+        let generation = (key >> 32) as u32;
+        let view = match generation >> KIND_SHIFT {
+            0 => views
+                .list
+                .get(i as usize)
+                .and_then(|(v, cur)| (*cur == generation).then(|| v.clone())),
+            PLACED => views.placed_of(i, generation),
+            _ => None,
+        };
+        if let Some(v) = view {
+            out.push((slot, key, v));
+        }
+    }
+    true
 }
 
 /// The words of the record at `handle`, if they are a view's.

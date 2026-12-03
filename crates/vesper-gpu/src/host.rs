@@ -437,6 +437,42 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// Whether WDDM residency priorities (`ID3D12Device1::SetResidencyPriority`)
+/// are applied to hot BVH/RT/descriptor-heap allocations (`HIGH`) and streaming
+/// texture pool heaps (`LOW`). On by default; `VESPER_RESIDENCY_PRIORITY=0`
+/// disables it.
+fn residency_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// Applies a user-mode WDDM residency priority (`HIGH` / `NORMAL` / `LOW`) to
+/// a committed `ID3D12Resource` or `ID3D12Heap`. Never call on placed or
+/// reserved resources, never call on `ID3D12DescriptorHeap`, and never pass
+/// `MAXIMUM`.
+pub(crate) fn set_residency_priority(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    if !residency_priority_enabled() {
+        return;
+    }
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        return;
+    };
+    let Ok(pageable) = object.cast::<ID3D12Pageable>() else {
+        return;
+    };
+    // SAFETY: live D3D12 device and pageable committed resource/heap owned by that device.
+    if let Err(e) = unsafe { device1.SetResidencyPriority(1, &Some(pageable), &priority) } {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(error = %e, priority = priority.0, "SetResidencyPriority failed");
+        });
+    }
+}
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -683,9 +719,11 @@ fn sweep_now() {
     crate::pool::room(host().and_then(|h| h.video_memory()), host_pressure);
     crate::pipeline::trim_library();
     let unmapped = crate::watch::take_unmapped_ranges();
+    crate::descriptor::evict_unmapped_buffers(&unmapped);
     if !unmapped.is_empty() {
         crate::shadow::evict_unmapped(&unmapped);
         crate::resource::evict_unmapped(&unmapped);
+        crate::memory::evict_unmapped(&unmapped);
     }
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -14057,6 +14095,79 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             assert!(!check(v, false), "release {v:?}");
             assert!(!check(v, true), "diag {v:?}");
         }
+    }
+
+    #[test]
+    fn residency_priority_applies_high_and_low_without_error() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = super::host() else {
+            return;
+        };
+        // 1. Committed DEFAULT UAV buffer (BVH arenas / directory / VAs).
+        let Some(buffer) = host.uav_buffer(64 << 10) else {
+            return;
+        };
+        super::set_residency_priority(&host.device, &buffer, D3D12_RESIDENCY_PRIORITY_HIGH);
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        // 2. Committed DEFAULT render-target texture.
+        let mut rt: Option<ID3D12Resource> = None;
+        let rt_res = unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 64,
+                    Height: 64,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut rt,
+            )
+        };
+        assert!(rt_res.is_ok(), "CreateCommittedResource RT failed: {rt_res:?}");
+        super::set_residency_priority(
+            &host.device,
+            rt.as_ref().expect("RT resource"),
+            D3D12_RESIDENCY_PRIORITY_HIGH,
+        );
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+
+        // 3. DEFAULT non-RT/DS texture pool ID3D12Heap.
+        let mut heap: Option<ID3D12Heap> = None;
+        let heap_res = unsafe {
+            host.device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: 64 << 10,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                },
+                &mut heap,
+            )
+        };
+        assert!(heap_res.is_ok(), "CreateHeap failed: {heap_res:?}");
+        super::set_residency_priority(
+            &host.device,
+            heap.as_ref().expect("texture pool heap"),
+            D3D12_RESIDENCY_PRIORITY_LOW,
+        );
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }
 

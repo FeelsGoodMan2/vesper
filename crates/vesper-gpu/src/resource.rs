@@ -3518,6 +3518,13 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if !reserved && (d.flags & (1 | 2)) != 0 {
+            crate::host::set_residency_priority(
+                &host.device,
+                t,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
+        }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });

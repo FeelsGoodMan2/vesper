@@ -4531,11 +4531,22 @@ pub(crate) fn take_unmapped_ranges() -> Vec<(u64, u64)> {
 
 /// True if `[start, end)` overlaps any sorted, disjoint interval in `ranges`.
 pub(crate) fn range_overlaps_sorted(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    range_overlap_point_sorted(ranges, start, end).is_some()
+}
+
+/// If `[start, end)` overlaps any sorted, disjoint interval `(s, e)` in
+/// `ranges`, returns `Some(start.max(s))` — an address guaranteed to lie in
+/// both `[start, end)` and the overlapping unmapped interval.
+pub(crate) fn range_overlap_point_sorted(ranges: &[(u64, u64)], start: u64, end: u64) -> Option<u64> {
     if ranges.is_empty() || end <= start {
-        return false;
+        return None;
     }
     let idx = ranges.partition_point(|&(_, r_end)| r_end <= start);
-    idx < ranges.len() && ranges[idx].0 < end
+    if idx < ranges.len() && ranges[idx].0 < end {
+        Some(start.max(ranges[idx].0))
+    } else {
+        None
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -7466,5 +7477,17 @@ mod reservation_tests {
         // Zero-length forget removes B by containing address.
         forget_watch_reservations(base_b + PAGE, 0);
         assert_eq!(registered_watch_reservation(base_b), None);
+    }
+
+    #[test]
+    fn range_overlap_point_sorted_returns_clamped_overlap_address() {
+        let ranges = vec![(0x1000, 0x2000), (0x4000, 0x5000)];
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x0, 0x1000), None);
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x0800, 0x1200), Some(0x1000));
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x1500, 0x1800), Some(0x1500));
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x2000, 0x4000), None);
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x3800, 0x4200), Some(0x4000));
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x5000, 0x6000), None);
+        assert_eq!(range_overlap_point_sorted(&ranges, 0x1500, 0x1500), None);
     }
 }

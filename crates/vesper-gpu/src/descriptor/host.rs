@@ -122,6 +122,15 @@ impl Made {
         self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
+        match self.locks[lock].try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -261,6 +270,14 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// Evicted buffer slots queued by `unmake_unmapped_buffers` on `vesper-sweep`
+    /// and drained inside `draw::heap_buffer_pass` while `buffer_sweep` is already held.
+    pending_sweep_clears: Mutex<Vec<u32>>,
+    /// Coalesced unmapped title memory ranges `(generation, sorted_disjoint_ranges)`
+    /// scanned incrementally across sweeps without starving recording threads.
+    pending_unmap_ranges: Mutex<(u64, Vec<(u64, u64)>)>,
+    /// Next slot index in `buffer_slots()` for incremental unmapped-buffer scanning.
+    unmap_scan_cursor: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -1957,6 +1974,9 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            pending_sweep_clears: Mutex::default(),
+            pending_unmap_ranges: Mutex::new((0, Vec::new())),
+            unmap_scan_cursor: std::sync::atomic::AtomicUsize::new(0),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2823,6 +2843,169 @@ impl HostHeap {
                 self.unmake(slot);
             }
         }
+    }
+
+    /// Drains buffer slots evicted on `vesper-sweep` so `draw::heap_buffer_pass`
+    /// clears their cached `BufferSweep` entries while already holding `buffer_sweep`.
+    pub(crate) fn take_pending_sweep_clears(&self) -> Vec<u32> {
+        match self.pending_sweep_clears.try_lock() {
+            Ok(mut guard) if !guard.is_empty() => std::mem::take(&mut *guard),
+            _ => Vec::new(),
+        }
+    }
+
+    /// True if title slot `slot` currently has no mirrored descriptor (`made == 0`).
+    pub(crate) fn is_unmade(&self, slot: u32) -> bool {
+        self.made.get(slot) == Some(0)
+    }
+
+    /// Incrementally unpins title buffer descriptor slots whose memory overlaps
+    /// unmapped intervals in `ranges` and is verified uncommitted right now.
+    /// Completely non-blocking against recording and submit threads: uses
+    /// chunked `VIEWS.try_read()`, `made.try_lock(slot)`, and queues
+    /// `BufferSweep` clears into `pending_sweep_clears` instead of locking
+    /// `self.buffer_sweep`.
+    pub(crate) fn unmake_unmapped_buffers(&self, ranges: &[(u64, u64)]) -> usize {
+        use std::sync::atomic::Ordering;
+        const CHUNK_SIZE: usize = 128;
+        const MAX_ACTIVE_PER_SWEEP: usize = 2048;
+        const MAX_RAW_PER_SWEEP: usize = 16384;
+        const MAX_PENDING_RANGES: usize = 2048;
+
+        if self.sampler {
+            return 0;
+        }
+        let (snap_gen, ranges_snap) = {
+            let mut guard = self.pending_unmap_ranges.lock().unwrap_or_else(|e| e.into_inner());
+            if !ranges.is_empty() {
+                guard.0 = guard.0.wrapping_add(1);
+                guard.1.extend_from_slice(ranges);
+                guard.1.retain(|&(s, e)| s < e);
+                if guard.1.len() > 1 {
+                    guard.1.sort_unstable();
+                    let mut w = 0usize;
+                    for r in 1..guard.1.len() {
+                        let (s, e) = guard.1[r];
+                        if s <= guard.1[w].1 {
+                            guard.1[w].1 = guard.1[w].1.max(e);
+                        } else {
+                            w += 1;
+                            guard.1[w] = (s, e);
+                        }
+                    }
+                    guard.1.truncate(w + 1);
+                }
+                if guard.1.len() > MAX_PENDING_RANGES {
+                    guard.1.truncate(MAX_PENDING_RANGES);
+                }
+            }
+            if guard.1.is_empty() {
+                return 0;
+            }
+            (guard.0, guard.1.clone())
+        };
+
+        let slots = self.buffer_slots();
+        if slots.is_empty() {
+            let mut guard = self.pending_unmap_ranges.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == snap_gen {
+                guard.1.clear();
+            }
+            self.unmap_scan_cursor.store(0, Ordering::Relaxed);
+            return 0;
+        }
+
+        let mut cur_idx = self.unmap_scan_cursor.load(Ordering::Relaxed);
+        if cur_idx >= slots.len() {
+            cur_idx = 0;
+        }
+        let mut active_checked = 0usize;
+        let mut raw_checked = 0usize;
+        let mut chunk: Vec<(u32, u64)> = Vec::with_capacity(CHUNK_SIZE);
+        let mut resolved: Vec<(u32, u64, View)> = Vec::with_capacity(CHUNK_SIZE);
+        let mut evicted: Vec<u32> = Vec::new();
+        let mut contended = false;
+
+        let flush_chunk = |chunk: &mut Vec<(u32, u64)>,
+                           resolved: &mut Vec<(u32, u64, View)>,
+                           evicted: &mut Vec<u32>|
+         -> bool {
+            if chunk.is_empty() {
+                return true;
+            }
+            if !super::try_view_at_batch(chunk, resolved) {
+                chunk.clear();
+                return false;
+            }
+            chunk.clear();
+            for &(slot, key, ref view) in resolved.iter() {
+                let Some((start, len)) = view_buffer_span(view) else {
+                    continue;
+                };
+                let end = start.saturating_add(len.max(1));
+                let Some(point) = crate::watch::range_overlap_point_sorted(&ranges_snap, start, end) else {
+                    continue;
+                };
+                let Some(_made) = self.made.try_lock(slot) else {
+                    continue;
+                };
+                if self.made.get(slot) != Some(key) {
+                    continue;
+                }
+                if crate::texture::committed(point as *const u8, 1) {
+                    continue;
+                }
+                self.buffers.remove(slot);
+                self.unmake(slot);
+                evicted.push(slot);
+            }
+            true
+        };
+
+        while cur_idx < slots.len()
+            && active_checked < MAX_ACTIVE_PER_SWEEP
+            && raw_checked < MAX_RAW_PER_SWEEP
+        {
+            let slot = slots[cur_idx];
+            cur_idx += 1;
+            raw_checked += 1;
+            let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+                continue;
+            };
+            if self
+                .kept_raw
+                .get(slot as usize)
+                .is_none_or(|c| c.load(Ordering::Acquire) == 0)
+            {
+                continue;
+            }
+            active_checked += 1;
+            chunk.push((slot, key));
+            if chunk.len() >= CHUNK_SIZE && !flush_chunk(&mut chunk, &mut resolved, &mut evicted) {
+                contended = true;
+                break;
+            }
+        }
+        if !contended && !chunk.is_empty() && !flush_chunk(&mut chunk, &mut resolved, &mut evicted) {
+            contended = true;
+        }
+
+        if !contended && cur_idx >= slots.len() {
+            self.unmap_scan_cursor.store(0, Ordering::Relaxed);
+            let mut guard = self.pending_unmap_ranges.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == snap_gen {
+                guard.1.clear();
+            }
+        } else {
+            self.unmap_scan_cursor.store(cur_idx, Ordering::Relaxed);
+        }
+
+        if !evicted.is_empty() {
+            let mut clears = self.pending_sweep_clears.lock().unwrap_or_else(|e| e.into_inner());
+            clears.extend_from_slice(&evicted);
+            tracing::debug!(count = evicted.len(), "sweep: unpinned unmapped buffer descriptor slots");
+        }
+        evicted.len()
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
@@ -4685,6 +4868,15 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
+/// Title virtual-address byte span `(start, len)` of any buffer view (SRV, UAV,
+/// placed buffer, or CBV).
+fn view_buffer_span(view: &View) -> Option<(u64, u64)> {
+    match view {
+        View::Constant(addr, size) => Some((*addr, u64::from(*size))),
+        _ => buffer_range(view),
+    }
+}
+
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
@@ -8629,5 +8821,84 @@ mod track3_descriptor_tests {
             assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
             unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn unmake_unmapped_buffers_unpins_unmapped_slot() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let Some(buf) = host.uav_buffer(4096) else {
+            return;
+        };
+        // SAFETY: private test pages to verify committed vs unmapped checks.
+        let live = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let dead = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!live.is_null() && !dead.is_null());
+        let live_addr = live as u64;
+        let dead_addr = dead as u64;
+
+        let Some([live_i, live_gen]) = super::super::constant_words(live_addr, 256) else {
+            unsafe {
+                VirtualFree(live, 0, MEM_RELEASE);
+                VirtualFree(dead, 0, MEM_RELEASE);
+            }
+            return;
+        };
+        let Some([dead_i, dead_gen]) = super::super::constant_words(dead_addr, 256) else {
+            unsafe {
+                VirtualFree(live, 0, MEM_RELEASE);
+                VirtualFree(dead, 0, MEM_RELEASE);
+            }
+            return;
+        };
+        let live_key = u64::from(live_i) | (u64::from(live_gen) << 32);
+        let dead_key = u64::from(dead_i) | (u64::from(dead_gen) << 32);
+
+        let (live_slot, dead_slot) = (5u32, 6u32);
+        heap.made.set(live_slot, live_key);
+        heap.buffers.put(live_slot);
+        heap.keep_ref(live_slot, Some(&buf));
+
+        heap.made.set(dead_slot, dead_key);
+        heap.buffers.put(dead_slot);
+        heap.keep_ref(dead_slot, Some(&buf));
+
+        // Release `dead` so its VA is genuinely uncommitted while `live` remains committed.
+        unsafe { VirtualFree(dead, 0, MEM_RELEASE) };
+
+        let mut ranges = vec![
+            (live_addr, live_addr + 65536),
+            (dead_addr, dead_addr + 65536),
+        ];
+        ranges.sort_unstable();
+
+        let evicted = heap.unmake_unmapped_buffers(&ranges);
+        assert_eq!(evicted, 1, "only uncommitted slot should be evicted");
+        assert_eq!(heap.made.get(dead_slot), Some(0));
+        assert_eq!(heap.kept_raw[dead_slot as usize].load(Ordering::Acquire), 0);
+        assert!(!heap.buffer_slots().contains(&dead_slot));
+        assert!(heap.is_unmade(dead_slot));
+        assert_eq!(heap.take_pending_sweep_clears(), vec![dead_slot]);
+        assert!(heap.take_pending_sweep_clears().is_empty());
+
+        // Live committed slot must remain pinned and untouched.
+        assert_eq!(heap.made.get(live_slot), Some(live_key));
+        assert_ne!(heap.kept_raw[live_slot as usize].load(Ordering::Acquire), 0);
+        assert!(heap.buffer_slots().contains(&live_slot));
+
+        // Clean up `live_slot` and free `live`.
+        {
+            let _made = heap.made.lock(live_slot);
+            heap.unmake(live_slot);
+        }
+        unsafe { VirtualFree(live, 0, MEM_RELEASE) };
     }
 }

@@ -260,6 +260,11 @@ struct Memory {
     reclaim_next_frame: u64,
     /// Last frame when [`Memory::reclaim_for_room`] emitted an info log.
     reclaim_log_frame: u64,
+    /// Unmapped title virtual-address intervals drained from `PENDING_UNMAPPED`
+    /// and scanned incrementally inside [`Memory::look_again`] once `pages` nears `cap`.
+    pending_unmapped: Vec<(u64, u64)>,
+    unmapped_packed_cursor: usize,
+    unmapped_page_cursor: usize,
     /// Windows of title memory itself ([`Memory::map`]).
     windows: usize,
     /// Packed structures the builder came to: the frame it last did.
@@ -321,6 +326,43 @@ struct Stats {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+/// Unmapped title virtual-address intervals deferred when `evict_unmapped`
+/// encounters a busy `MEMORY` lock on `vesper-sweep` (drained on next sweep).
+static PENDING_UNMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Sorts and coalesces non-empty `[start, end)` intervals in place, capping at `cap`.
+fn merge_sorted_ranges(ranges: &mut Vec<(u64, u64)>, cap: usize) {
+    ranges.retain(|&(s, e)| s < e);
+    if ranges.len() > 1 {
+        ranges.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..ranges.len() {
+            let (s, e) = ranges[read];
+            if s <= ranges[write].1 {
+                ranges[write].1 = ranges[write].1.max(e);
+            } else {
+                write += 1;
+                ranges[write] = (s, e);
+            }
+        }
+        ranges.truncate(write + 1);
+    }
+    if ranges.len() > cap {
+        ranges.truncate(cap);
+    }
+}
+
+/// Queues unmapped title virtual-address intervals for incremental BVH page
+/// eviction inside [`Memory::look_again`] on the submit thread. Never locks
+/// `MEMORY` on `vesper-sweep` (preventing priority-inversion stalls on `front`).
+pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut pending = PENDING_UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    pending.extend_from_slice(ranges);
+    merge_sorted_ranges(&mut pending, 4096);
+}
 
 /// Static immutable GPU virtual addresses published once [`Memory::new`] succeeds,
 /// enabling the lock-free `Use::Reads` fast path in [`ready`].
@@ -408,6 +450,9 @@ impl Memory {
             reclaim_hand: 0,
             reclaim_next_frame: 0,
             reclaim_log_frame: 0,
+            pending_unmapped: Vec::new(),
+            unmapped_packed_cursor: 0,
+            unmapped_page_cursor: 0,
             windows: 0,
             packed: HashMap::new(),
             packed_order: Vec::new(),
@@ -664,6 +709,101 @@ impl Memory {
         self.retiring.push_back((self.frame.saturating_add(RETIRE_FRAMES), held.copy, held.at));
     }
 
+    /// Incrementally retires packed structures and unowned BVH pages overlapping
+    /// queued unmapped ranges inside `look_again` (already holding `MEMORY` on
+    /// the submit thread), bounded per frame and only active once `pages` reaches
+    /// 75% of `cap`.
+    fn drain_unmapped_budget(&mut self) {
+        const MAX_PACKED: usize = 128;
+        const MAX_PAGES: usize = 512;
+        if let Ok(mut pending) = PENDING_UNMAPPED.try_lock()
+            && !pending.is_empty()
+        {
+            self.pending_unmapped.append(&mut *pending);
+            merge_sorted_ranges(&mut self.pending_unmapped, 4096);
+            self.unmapped_packed_cursor = 0;
+            self.unmapped_page_cursor = 0;
+        }
+        let cap = max_pages().min(MOST);
+        if self.pending_unmapped.is_empty() || self.pages.len() < cap * 75 / 100 {
+            if self.pending_unmapped.len() > 1024 {
+                self.pending_unmapped.clear();
+            }
+            return;
+        }
+        let pages_before = self.pages.len();
+
+        let mut inspected_packed = 0usize;
+        while inspected_packed < MAX_PACKED && self.unmapped_packed_cursor < self.packed_order.len() {
+            let address = self.packed_order[self.unmapped_packed_cursor];
+            let Some(packed) = self.packed.get(&address) else {
+                self.packed_order.swap_remove(self.unmapped_packed_cursor);
+                continue;
+            };
+            inspected_packed += 1;
+            let len = packed.len;
+            if crate::watch::range_overlaps_sorted(
+                &self.pending_unmapped,
+                address,
+                address.saturating_add(len),
+            ) && !self.there(address)
+            {
+                self.gone(address);
+                self.packed_order.swap_remove(self.unmapped_packed_cursor);
+                continue;
+            }
+            self.unmapped_packed_cursor += 1;
+        }
+
+        let mut inspected_pages = 0usize;
+        while inspected_pages < MAX_PAGES && self.unmapped_page_cursor < self.order.len() {
+            let page = self.order[self.unmapped_page_cursor];
+            let Some(held) = self.pages.get(&page) else {
+                self.order.swap_remove(self.unmapped_page_cursor);
+                continue;
+            };
+            inspected_pages += 1;
+            if held.owners == 0
+                && crate::watch::range_overlaps_sorted(
+                    &self.pending_unmapped,
+                    page * PAGE,
+                    (page + 1) * PAGE,
+                )
+                && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
+            {
+                self.retire_page(page);
+                self.order.swap_remove(self.unmapped_page_cursor);
+                continue;
+            }
+            self.unmapped_page_cursor += 1;
+        }
+
+        if self.unmapped_packed_cursor >= self.packed_order.len()
+            && self.unmapped_page_cursor >= self.order.len()
+        {
+            self.pending_unmapped.clear();
+            self.unmapped_packed_cursor = 0;
+            self.unmapped_page_cursor = 0;
+        }
+        if self.packed_sweep >= self.packed_order.len() {
+            self.packed_sweep = 0;
+        }
+        if self.sweep >= self.order.len() {
+            self.sweep = 0;
+        }
+        if self.reclaim_hand >= self.order.len() {
+            self.reclaim_hand = 0;
+        }
+        let retired = pages_before.saturating_sub(self.pages.len());
+        if retired > 0 {
+            tracing::debug!(
+                retired,
+                remaining = self.pages.len(),
+                "title memory by address: incrementally evicted unmapped BVH pages"
+            );
+        }
+    }
+
     /// Emergency bounded clock-hand sweep when `pages.len()` reaches `cap`:
     /// first inspects up to `MAX_PACKED_INSPECT` (256) packed structures to
     /// retire dead streamed-out builders via [`Self::gone`], then inspects at
@@ -836,6 +976,7 @@ impl Memory {
     /// queries.
     fn look_again(&mut self) {
         self.drain_retiring();
+        self.drain_unmapped_budget();
         let count = self.order.len().div_ceil(SWEEP);
         let mut batch = Vec::with_capacity(count);
         for _ in 0..count {
@@ -2312,5 +2453,28 @@ mod tests {
             false
         });
         assert!(shifts.is_empty(), "non-build dispatches must not emit shift8");
+    }
+
+    #[test]
+    fn evict_unmapped_merges_ranges_and_handles_empty_safely() {
+        let mut ranges = vec![
+            (0x3000, 0x4000),
+            (0x1000, 0x2000),
+            (0x2000, 0x2800),
+            (0x1800, 0x2400),
+            (0x5000, 0x5000), // empty interval ignored
+        ];
+        super::merge_sorted_ranges(&mut ranges, 64);
+        assert_eq!(ranges, vec![(0x1000, 0x2800), (0x3000, 0x4000)]);
+
+        // Cap enforcement keeps valid sorted disjoint intervals.
+        let mut many: Vec<(u64, u64)> = (0..10u64).map(|i| (i * 0x2000, i * 0x2000 + 0x1000)).collect();
+        super::merge_sorted_ranges(&mut many, 4);
+        assert_eq!(many.len(), 4);
+        assert_eq!(many[0], (0x0, 0x1000));
+        assert_eq!(many[3], (0x6000, 0x7000));
+
+        // No-op call with empty ranges never panics even when `MEMORY` is None.
+        super::evict_unmapped(&[]);
     }
 }
