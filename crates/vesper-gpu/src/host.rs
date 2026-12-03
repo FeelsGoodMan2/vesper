@@ -9579,6 +9579,7 @@ impl HostList {
                         batch.title_written_range(p.dst as u64, p.len as u64);
                     }
                     if let Some(bytes) = p.prepare(free) {
+                        p.shadow.promote_from_direct_title();
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
@@ -10897,6 +10898,17 @@ pub(crate) fn copy_streamed(dst: *mut u8, src: *const u8, len: usize) {
     // find the lines in the cache.
     const FEW: usize = 4096;
     copy_mapped_as(dst, src, len, false, len >= FEW && stream_refresh());
+}
+
+/// [`copy_mapped`] of title memory directly into write-combining upload memory
+/// (`D3D12_HEAP_TYPE_UPLOAD`), always using SEH-safe AVX2 streaming stores
+/// (`vesper_safe_stream`) above 4 KiB when available.
+pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
+    const FEW: usize = 4096;
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    let stream = len >= FEW
+        && *AVX2.get_or_init(|| crate::safecopy::on() && std::is_x86_feature_detected!("avx2"));
+    copy_mapped_as(dst, src, len, false, stream);
 }
 
 /// Whether [`copy_streamed`] streams.

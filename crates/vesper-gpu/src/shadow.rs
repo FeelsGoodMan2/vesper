@@ -491,6 +491,14 @@ pub(crate) struct Shadow {
     uav_capable: AtomicU8,
     /// Lock-free clean-range cache for guarded and write-watched fast paths.
     clean: CleanCache,
+    /// When true, this read-only carded title buffer/window uploads directly
+    /// from title memory into the per-submission upload slab (`host::send::take`)
+    /// without committing or mirroring bytes into `Card::plain`. Promoted to
+    /// `false` (backfilling touched pages into `Plain`) before any GPU write,
+    /// readback, placed copy, or `changes_only` diff.
+    direct_title: std::sync::atomic::AtomicBool,
+    /// Serializes one-time promotion out of `direct_title` into `Plain`.
+    direct_lock: Mutex<()>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -693,6 +701,15 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// Whether read-only carded title buffers and windows upload directly from
+/// title memory into the per-submission upload slab without committing or
+/// mirroring into a `Plain` RAM copy (`VESPER_DIRECT_CARD_UPLOAD`, on by
+/// default; set to `0` to disable).
+fn direct_card_upload_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_DIRECT_CARD_UPLOAD").is_none_or(|v| v != "0"))
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -1191,6 +1208,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             done += hi - lo;
+            shadow.promote_from_direct_title();
             shadow.ensure_plain_committed(lo - start, hi - lo);
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
@@ -1214,6 +1232,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 
 /// Copies of memory (from, to, bytes: apart) into write-combining
 /// `D3D12_HEAP_TYPE_UPLOAD` memory, on several threads if they are many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     const PARALLEL_THRESHOLD: usize = 32 << 10;
     const SLICE_MAX: usize = 64 << 10;
@@ -1246,6 +1265,51 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
         let (src, dst, len) = work[i];
         // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
         unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
+    });
+}
+
+/// Like [`copy_all`], where each tuple's `direct` flag selects SEH-safe
+/// [`crate::host::copy_mapped_wc`] (reading directly from title memory into WC
+/// upload memory with AVX2 streaming stores) vs [`copy_streaming_if`] (reading
+/// from committed `Plain` host memory).
+pub(crate) fn copy_all_mapped(copies: Vec<(usize, usize, usize, bool)>) {
+    const PARALLEL_THRESHOLD: usize = 32 << 10;
+    const SLICE_MAX: usize = 64 << 10;
+    let copy_one = |src: usize, dst: usize, len: usize, direct: bool| {
+        if direct {
+            crate::host::copy_mapped_wc(dst as *mut u8, src as *const u8, len);
+        } else {
+            // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
+            unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
+        }
+    };
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes <= PARALLEL_THRESHOLD {
+        for (src, dst, len, direct) in copies {
+            copy_one(src, dst, len, direct);
+        }
+        return;
+    }
+    let has_large = copies.iter().any(|c| c.2 > SLICE_MAX);
+    let slices: Vec<(usize, usize, usize, bool)>;
+    let work: &[(usize, usize, usize, bool)] = if has_large {
+        let mut out = Vec::with_capacity(copies.len() + bytes / SLICE_MAX);
+        for (src, dst, len, direct) in copies {
+            let mut at = 0;
+            while at < len {
+                let n = SLICE_MAX.min(len - at);
+                out.push((src + at, dst + at, n, direct));
+                at += n;
+            }
+        }
+        slices = out;
+        &slices
+    } else {
+        &copies
+    };
+    wide_each(work.len(), |i| {
+        let (src, dst, len, direct) = work[i];
+        copy_one(src, dst, len, direct);
     });
 }
 
@@ -4452,6 +4516,8 @@ impl Shadow {
             xmem_pool: AtomicU8::new(0),
             uav_capable: AtomicU8::new(0),
             clean: CleanCache::new(),
+            direct_title: std::sync::atomic::AtomicBool::new(false),
+            direct_lock: Mutex::new(()),
         }
     }
 
@@ -4571,6 +4637,7 @@ impl Shadow {
         if self.place.is_some() || self.is_gpu_readonly() {
             return;
         }
+        self.promote_from_direct_title();
         let range = (address, address + len);
         // If this buffer already promoted to GPU-only (and is not coherent),
         // skip compare/fetch/merge.
@@ -5121,6 +5188,7 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            self.promote_from_direct_title();
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -5505,6 +5573,7 @@ impl Shadow {
         if !refresh_check_on() {
             return;
         }
+        self.promote_from_direct_title();
         const SAMPLE: usize = 256;
         // Blocks found differing: how many refreshes in a row.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
@@ -5670,6 +5739,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        self.promote_from_direct_title();
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5741,6 +5811,7 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
+        self.promote_from_direct_title();
         let whole = (!known || card.plain.as_ref().is_some_and(|p| p.was_decommitted()))
             && card.before.get().is_none();
         let start = self.start as usize;
@@ -5804,6 +5875,19 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        if self.is_direct_title() {
+            let off = from - start;
+            let len = to - from;
+            if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) {
+                plain.mark_direct_touched(off, len);
+            }
+            self.changed(off, to - start);
+            self.card_changed(off, to - start);
+            return len;
+        }
         self.ensure_plain_committed(from - start, to - from);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -5823,6 +5907,68 @@ impl Shadow {
         to - from
     }
 
+    /// Whether this carded copy uploads directly from title memory into the
+    /// per-submission upload slab without maintaining a committed `Plain` copy.
+    #[inline]
+    pub(crate) fn is_direct_title(&self) -> bool {
+        self.direct_title.load(Ordering::Acquire)
+            && !self.changes_only.load(Ordering::Relaxed)
+            && !send_changed()
+            && !crate::host::upcheck::on()
+    }
+
+    /// Promotes a direct-title carded shadow to a full `Plain` CPU-side mirror
+    /// before the first GPU write, readback, placed copy, or `changes_only` diff.
+    /// Backfills every page touched while direct-title from title memory into
+    /// `Plain` and marks those ranges dirty so `card_before` syncs
+    /// `VRAM == Plain == Title` before the shader runs.
+    pub(crate) fn promote_from_direct_title(&self) {
+        if !self.direct_title.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.direct_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.direct_title.load(Ordering::Acquire) {
+            return;
+        }
+        let start = self.start as usize;
+        let len = self.len as usize;
+        let mut runs: Vec<(usize, usize)> = self
+            .card
+            .as_ref()
+            .and_then(|c| c.plain.as_ref())
+            .map_or_else(Vec::new, |p| p.direct_touched_runs(len));
+        {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let base = start / PAGE;
+            for (i, &at) in copied.iter().enumerate() {
+                if at != 0 {
+                    let page_lo = ((base + i) * PAGE).max(start) - start;
+                    let page_hi = ((base + i + 1) * PAGE).min(start + len) - start;
+                    if page_lo < page_hi {
+                        runs.push((page_lo, page_hi));
+                    }
+                }
+            }
+        }
+        if let Some(card) = &self.card {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            runs.extend(dirty.iter().copied());
+        }
+        let runs = joined(runs);
+        for (lo, hi) in runs {
+            let lo = lo.min(len);
+            let hi = hi.min(len);
+            if lo >= hi {
+                continue;
+            }
+            self.ensure_plain_committed(lo, hi - lo);
+            // SAFETY: `[lo, hi)` lies within `self.len` and was just committed in `Plain`.
+            crate::host::copy_mapped(unsafe { self.data.add(lo) }, (start + lo) as *const u8, hi - lo, false);
+            self.card_changed(lo, hi);
+        }
+        self.direct_title.store(false, Ordering::Release);
+    }
+
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
@@ -5832,6 +5978,7 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
+        self.promote_from_direct_title();
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
@@ -5919,6 +6066,7 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
+        self.promote_from_direct_title();
         self.clean.invalidate();
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
@@ -5946,6 +6094,7 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
+        self.promote_from_direct_title();
         self.ensure_plain_committed(at, to - at);
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
@@ -6136,6 +6285,7 @@ impl Shadow {
         if self.card.is_none() || self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.promote_from_direct_title();
         self.clean.invalidate();
         self.ensure_plain_committed(at, gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -6209,6 +6359,7 @@ impl Shadow {
         if self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.promote_from_direct_title();
         self.clean.invalidate();
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_plain_committed(at, gpu.len());
@@ -6323,6 +6474,7 @@ impl Shadow {
         {
             return 0;
         }
+        self.promote_from_direct_title();
         self.clean.invalidate();
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
@@ -7409,6 +7561,13 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
         tracing::debug!(start = format_args!("{start:#x}"), len, "buffer copied to the host");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    if card.as_ref().is_some_and(|c| c.plain.is_some())
+        && direct_card_upload_on()
+        && !send_changed()
+        && !crate::host::upcheck::on()
+    {
+        shadow.direct_title.store(true, Ordering::Relaxed);
+    }
     shadow.card = card;
     Some(wrap_shadow(shadow))
 }
@@ -7976,6 +8135,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     );
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    if card.as_ref().is_some_and(|c| c.plain.is_some())
+        && direct_card_upload_on()
+        && !send_changed()
+        && !crate::host::upcheck::on()
+    {
+        shadow.direct_title.store(true, Ordering::Relaxed);
+    }
     shadow.card = card;
     let shadow = wrap_shadow(shadow);
     if shadow.card.is_some() {
@@ -8404,6 +8570,7 @@ struct Plain {
     len: usize,
     pages: usize,
     committed: Box<[AtomicU64]>,
+    direct_touched: Box<[AtomicU64]>,
     commit_lock: Mutex<()>,
     ever_decommitted: std::sync::atomic::AtomicBool,
 }
@@ -8425,14 +8592,66 @@ impl Plain {
         }
         let words = pages.div_ceil(64);
         let committed = (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let direct_touched = (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
         Some(Plain {
             ptr: at.cast(),
             len: reserve,
             pages,
             committed,
+            direct_touched,
             commit_lock: Mutex::new(()),
             ever_decommitted: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn mark_direct_touched(&self, off: usize, len: usize) {
+        if len == 0 || off >= self.len {
+            return;
+        }
+        let end = off.saturating_add(len).min(self.len);
+        let first = off / PLAIN_PAGE;
+        let last = end.div_ceil(PLAIN_PAGE).min(self.pages);
+        let mut p = first;
+        while p < last {
+            let word_idx = p / 64;
+            let bit = p % 64;
+            let count = (64 - bit).min(last - p);
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit };
+            if (self.direct_touched[word_idx].load(Ordering::Relaxed) & mask) != mask {
+                self.direct_touched[word_idx].fetch_or(mask, Ordering::Release);
+            }
+            p += count;
+        }
+    }
+
+    fn direct_touched_runs(&self, limit: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut cur: Option<(usize, usize)> = None;
+        for p in 0..self.pages {
+            let set = (self.direct_touched[p / 64].load(Ordering::Acquire) >> (p % 64)) & 1 != 0;
+            if set {
+                let lo = p * PLAIN_PAGE;
+                if lo >= limit {
+                    break;
+                }
+                let hi = (lo + PLAIN_PAGE).min(limit);
+                match cur.as_mut() {
+                    Some((_, end)) if *end == lo => *end = hi,
+                    Some(prev) => {
+                        runs.push(*prev);
+                        cur = Some((lo, hi));
+                    }
+                    None => cur = Some((lo, hi)),
+                }
+            } else if let Some(prev) = cur.take() {
+                runs.push(prev);
+            }
+        }
+        if let Some(prev) = cur {
+            runs.push(prev);
+        }
+        runs
     }
 
     #[inline]
@@ -9089,5 +9308,84 @@ mod track2_tests {
         title_b[128..132].copy_from_slice(&[1, 2, 3, 4]);
         send_copied(title_b.as_ptr() as usize + 128, 4);
         assert_eq!(&host_b[128..132], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn direct_title_card_skips_plain_commit_until_promoted() {
+        let mut title = vec![0u8; 3 * PLAIN_PAGE];
+        for (i, b) in title[..PLAIN_PAGE].iter_mut().enumerate() {
+            *b = ((i * 7 + 3) & 0xFF) as u8;
+        }
+        for (i, b) in title[2 * PLAIN_PAGE..].iter_mut().enumerate() {
+            *b = ((i * 13 + 9) & 0xFF) as u8;
+        }
+        let start = title.as_ptr() as u64;
+        let len = title.len() as u64;
+
+        let plain = Plain::new(len as usize).expect("Plain::new");
+        let data = plain.ptr;
+        // SAFETY: dummy handle never called in this unit test; shadow is forgotten at end.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.card = Some(Card {
+            staging: None,
+            plain: Some(plain),
+            before: std::sync::OnceLock::new(),
+            before_stale: Default::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size: len,
+        });
+        shadow.direct_title.store(true, Ordering::Release);
+        let shadow = wrap_shadow(shadow);
+
+        let committed_before = plain_committed_bytes();
+        assert!(shadow.is_direct_title());
+
+        // Copy page 0 (full) and a partial slice inside page 2: must queue dirty ranges
+        // WITHOUT committing any `Plain` pages!
+        let n0 = shadow.copy(start as usize, start as usize + PLAIN_PAGE);
+        assert_eq!(n0, PLAIN_PAGE);
+        let n2 = shadow.copy(start as usize + 2 * PLAIN_PAGE + 64, start as usize + 2 * PLAIN_PAGE + 192);
+        assert_eq!(n2, 128);
+        assert_eq!(plain_committed_bytes(), committed_before, "direct_title copy must commit 0 bytes in Plain");
+        assert!(!shadow.card.as_ref().unwrap().plain.as_ref().unwrap().is_committed_range(0, 1));
+        assert!(!shadow.card.as_ref().unwrap().plain.as_ref().unwrap().is_committed_range(2, 3));
+        let dirty = shadow.take_dirty();
+        assert_eq!(joined(dirty), vec![(0, PLAIN_PAGE), (2 * PLAIN_PAGE + 64, 2 * PLAIN_PAGE + 192)]);
+
+        // Now promote (simulating first GPU write): page 0 and page 2 must be committed,
+        // backfilled from title memory, and queued in `card.dirty`, while untouched page 1 stays uncommitted!
+        shadow.promote_from_direct_title();
+        assert!(!shadow.is_direct_title());
+        let plain_ref = shadow.card.as_ref().unwrap().plain.as_ref().unwrap();
+        assert!(plain_ref.is_committed_range(0, 1));
+        assert!(!plain_ref.is_committed_range(1, 2), "untouched page 1 must stay uncommitted");
+        assert!(plain_ref.is_committed_range(2, 3));
+        assert_eq!(plain_committed_bytes(), committed_before + (2 * PLAIN_PAGE) as u64);
+
+        // SAFETY: pages 0 and 2 were just committed and backfilled.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts(shadow.data, PLAIN_PAGE), &title[..PLAIN_PAGE]);
+            assert_eq!(
+                std::slice::from_raw_parts(shadow.data.add(2 * PLAIN_PAGE), PLAIN_PAGE),
+                &title[2 * PLAIN_PAGE..3 * PLAIN_PAGE]
+            );
+        }
+        let promoted_dirty = joined(shadow.take_dirty());
+        assert_eq!(promoted_dirty, vec![(0, PLAIN_PAGE), (2 * PLAIN_PAGE, 3 * PLAIN_PAGE)]);
+
+        // Subsequent copy after promotion writes directly into `Plain` as normal.
+        title[100] ^= 0xFF;
+        shadow.copy(start as usize + 100, start as usize + 104);
+        // SAFETY: page 0 is committed.
+        assert_eq!(unsafe { *shadow.data.add(100) }, title[100]);
+
+        // Decommit test `Plain` pages so global `PLAIN_COMMIT_BYTES` stays balanced for sibling tests,
+        // then forget `shadow` because its dummy `ID3D12Resource` handle must not be released.
+        // SAFETY: exclusive test access to `plain_ref`.
+        unsafe { plain_ref.decommit_all() };
+        std::mem::forget(shadow);
     }
 }

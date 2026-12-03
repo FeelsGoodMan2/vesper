@@ -535,6 +535,47 @@ unsafe fn write_scatter_pairs(from: usize, ranges: &[(usize, usize)], mut dst: *
     written
 }
 
+/// Like [`write_scatter_pairs`], but reads each short range through SEH-safe
+/// [`crate::host::copy_mapped`] into a stack buffer so unmapped title pages
+/// safely zero-fill instead of faulting when uploading directly from title
+/// memory (`VESPER_DIRECT_CARD_UPLOAD=1`).
+///
+/// # Safety
+/// `dst` must be writable and valid for at least as many `[u32; 2]` pairs as
+/// the short ranges in `ranges` contain.
+unsafe fn write_scatter_pairs_mapped(from: usize, ranges: &[(usize, usize)], mut dst: *mut [u32; 2]) -> usize {
+    let mut stage = [[0u32; 2]; SCATTER_STAGE_PAIRS];
+    let mut buf = [0u8; SHORT];
+    let mut staged = 0usize;
+    let mut written = 0usize;
+    for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+        let len = b - a;
+        crate::host::copy_mapped(buf.as_mut_ptr(), (from + a) as *const u8, len, false);
+        for rel in (0..len).step_by(4) {
+            let word = u32::from_ne_bytes([buf[rel], buf[rel + 1], buf[rel + 2], buf[rel + 3]]);
+            stage[staged] = [(a + rel) as u32, word];
+            staged += 1;
+            if staged == SCATTER_STAGE_PAIRS {
+                // SAFETY: caller guarantees `dst` has room for all pairs.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, SCATTER_STAGE_PAIRS);
+                    dst = dst.add(SCATTER_STAGE_PAIRS);
+                }
+                written += SCATTER_STAGE_PAIRS;
+                staged = 0;
+            }
+        }
+    }
+    if staged > 0 {
+        // SAFETY: caller guarantees `dst` has room for the remaining pairs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, staged);
+        }
+        written += staged;
+    }
+    written
+}
+
 /// Computes `(copy_src_offset, srv_gpu_va)` for a submission slice.
 /// When `from_bounce` is true, the copy queue has already copied the slice to
 /// offset `0` of the bounce buffer.
@@ -573,39 +614,48 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let base_data = memory.slab.data + memory.offset as usize;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        shadow.ensure_plain_committed_ranges(ranges);
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, base_data + to as usize, n)));
+        let direct = shadow.is_direct_title();
+        let from = if direct {
+            shadow.span().0 as usize
+        } else {
+            shadow.ensure_plain_committed_ranges(ranges);
+            shadow.card_data() as usize
+        };
+        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, base_data + to as usize, n, direct)));
         if copy.pairs.1 > 0 {
             // (80,000 runs of some words a frame: in pieces of work.)
             let mut to = base_data + copy.pairs.0 as usize;
             for ranges in ranges.chunks(RUNS_AT_A_TIME) {
                 let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
                 if words > 0 {
-                    work.push((from, ranges, to));
+                    work.push((from, ranges, to, direct));
                     to += words * 8;
                 }
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        // SAFETY: inside the copy's mapping (its CPU side, which the thread
-        // that asked, and waits, alone writes in these ranges) and inside this
-        // submission's disjoint slice of the upload slab, a piece of work's
-        // behind the last one's.
+        let (from, ranges, to, direct) = work[i];
+        // SAFETY: inside the copy's mapping (or title memory when `direct`,
+        // read via SEH-safe `copy_mapped`) and inside this submission's
+        // disjoint slice of the upload slab, a piece of work's behind the
+        // last one's.
         unsafe {
-            write_scatter_pairs(from, ranges, to as *mut [u32; 2]);
+            if direct {
+                write_scatter_pairs_mapped(from, ranges, to as *mut [u32; 2]);
+            } else {
+                write_scatter_pairs(from, ranges, to as *mut [u32; 2]);
+            }
         }
     };
     crate::shadow::wide_each(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    crate::shadow::copy_all_mapped(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }
@@ -909,5 +959,40 @@ mod tests {
             assert_eq!(off as usize, i * 4);
             assert_eq!(val, src[i]);
         }
+    }
+
+    #[test]
+    fn write_scatter_pairs_mapped_reads_mapped_and_zeros_unmapped() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE_SIZE: usize = 65536;
+        // Reserve two 64 KiB pages; commit only the first, leaving the second unmapped (PAGE_NOACCESS).
+        // SAFETY: test-owned reservation freed before returning.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE_SIZE, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!base.is_null());
+        let committed = unsafe { VirtualAlloc(base.cast(), PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+
+        let expected: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+        // SAFETY: first page is committed PAGE_READWRITE.
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr().cast::<u8>(), base.add(16), 16);
+        }
+
+        // One mapped short range in page 0 (4 words) + one unmapped short range in page 1 (2 words).
+        let ranges = [(16, 32), (PAGE_SIZE + 8, PAGE_SIZE + 16)];
+        let mut dst = vec![[0xDEAD_BEEFu32; 2]; 6];
+        // SAFETY: `dst` has room for 6 pairs; `write_scatter_pairs_mapped` handles unmapped sources safely.
+        let written = unsafe { write_scatter_pairs_mapped(base as usize, &ranges, dst.as_mut_ptr()) };
+        assert_eq!(written, 6);
+        for (i, &val) in expected.iter().enumerate() {
+            assert_eq!(dst[i], [(16 + i * 4) as u32, val]);
+        }
+        assert_eq!(dst[4], [(PAGE_SIZE + 8) as u32, 0]);
+        assert_eq!(dst[5], [(PAGE_SIZE + 12) as u32, 0]);
+
+        // SAFETY: releasing the test reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }
