@@ -2866,8 +2866,8 @@ pub(crate) fn let_go_idle() {
 #[cfg(windows)]
 pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
     use std::sync::atomic::Ordering::Relaxed;
-    const UNMAPPED_EVICT_IDLE_MS: u64 = 500;
-    const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 2;
+    const UNMAPPED_EVICT_IDLE_MS: u64 = 0;
+    const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 0;
     if ranges.is_empty() {
         return;
     }
@@ -2884,12 +2884,7 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             let r = unsafe { &*(at as *const Resource) };
             let data = r.data() as usize;
             let used = r.host.used.load(Relaxed);
-            if data == 0
-                || used == 0
-                || !fills(&r.desc)
-                || crate::texture::host_wrote(at)
-                || !crate::host::long_ago(used, UNMAPPED_EVICT_IDLE_MS, UNMAPPED_EVICT_IDLE_FRAMES)
-            {
+            if data == 0 || used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
                 continue;
             }
             if crate::watch::range_overlaps_sorted(ranges, data as u64, (data as u64).saturating_add(1)) {

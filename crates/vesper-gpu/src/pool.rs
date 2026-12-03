@@ -310,13 +310,15 @@ impl<B: Clone> Pool<B> {
         dropped: &mut Vec<B>,
         make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, 0, Ripe::ALL, dropped, make)
+        let (piece, memory, again, _) = self.take_ripe(len, align, now, 0, Ripe::ALL, dropped, make)?;
+        Some((piece, memory, again))
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty. `now_ms` drives rest expiry and growth
     /// retry backoff; `finished_sub` gates piece reuse and empty-block drops on
-    /// actual GPU submission completion.
+    /// actual GPU submission completion. Also returns `unripe = true` when the
+    /// piece had to be cut from a block not yet ripe.
     fn take_ripe(
         &mut self,
         len: u64,
@@ -326,7 +328,7 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         dropped: &mut Vec<B>,
         mut make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
+    ) -> Option<(Piece, B, bool, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         let cap = if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 };
@@ -381,8 +383,9 @@ impl<B: Clone> Pool<B> {
                 (i, start)
             }
         };
+        let unripe = ripe.ahead > 0 && !ripe.is(self.blocks[i].as_ref()?);
         if ripe.ahead > 0 {
-            if !ripe.is(self.blocks[i].as_ref()?) {
+            if unripe {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
@@ -398,7 +401,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
-        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+        Some((Piece { block: i, start, len }, block.memory.clone(), again, unripe))
     }
 
     /// A new block from `make`, unless one was refused less than 500 ms ago
@@ -659,6 +662,21 @@ fn small_placement() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_POOL_SMALL").is_some_and(|v| v != "0"))
 }
 
+/// Whether genuinely single-4 KiB-page textures (`SizeInBytes <= 4096 && Alignment == 4096`)
+/// use 4 KiB placement (`VESPER_POOL_TINY_4K`, on by default; `=0` forces 64 KiB).
+/// Because the entire texture (every mip) fits inside a single 4 KiB page, it can
+/// never cross a 64 KiB boundary (avoiding the multi-page 256x256 BC fault).
+fn tiny_4k_placement() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_POOL_TINY_4K").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+fn eligible_tiny_4k(size_in_bytes: u64, alignment: u64) -> bool {
+    let small = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    size_in_bytes > 0 && size_in_bytes <= small && alignment == small
+}
+
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
 /// was placed in. A block's address is taken as the lowest of its textures'
 /// descriptor bases less their pieces' starts (a texture's first level may
@@ -734,9 +752,9 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
     }
 }
 
-/// Textures made in the last second ([`fresh`]), when, and whether their heap
-/// piece had been used before (`reused`).
-static RECENT: Mutex<VecDeque<(usize, u64, bool)>> = Mutex::new(VecDeque::new());
+/// Textures made in the last second ([`fresh`]), when, whether their heap
+/// piece had been used before (`reused`), and whether their block was unripe.
+static RECENT: Mutex<VecDeque<(usize, u64, bool, bool)>> = Mutex::new(VecDeque::new());
 
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
@@ -761,7 +779,22 @@ pub(crate) fn fresh_unreused(texture: &ID3D12Resource) -> bool {
         .is_some_and(|r| !r.2)
 }
 
-fn made_now(texture: &ID3D12Resource, reused: bool) {
+/// Whether `texture` was placed into a brand-new unripe heap block within the
+/// last second (blocks older than 1s are already ripe and Direct-resident).
+pub(crate) fn from_unripe_block(texture: &ID3D12Resource) -> bool {
+    let raw = texture.as_raw() as usize;
+    let since = now().saturating_sub(1000);
+    RECENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .take_while(|r| r.1 >= since)
+        .find(|r| r.0 == raw)
+        .is_some_and(|r| r.3)
+}
+
+fn made_now(texture: &ID3D12Resource, reused: bool, unripe: bool) {
     let now = now();
     let raw = texture.as_raw() as usize;
     {
@@ -769,7 +802,7 @@ fn made_now(texture: &ID3D12Resource, reused: bool) {
         while recent.front().is_some_and(|r| r.1 + 1000 < now) {
             recent.pop_front();
         }
-        recent.push_back((raw, now, reused));
+        recent.push_back((raw, now, reused, unripe));
     }
     let begun = crate::host::submissions().0;
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
@@ -844,10 +877,19 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    let small_all = small_placement();
+    let try_small = small_all || tiny_4k_placement();
+    d.Alignment = if try_small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    let keep_small = if small_all {
+        info.SizeInBytes != u64::MAX && info.Alignment == d.Alignment
+    } else if try_small {
+        eligible_tiny_4k(info.SizeInBytes, info.Alignment)
+    } else {
+        true
+    };
+    if !keep_small || info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -889,7 +931,7 @@ pub(crate) unsafe fn texture(
     for heap in dropped {
         crate::host::retire(heap);
     }
-    let (piece, heap, again) = taken?;
+    let (piece, heap, again, unripe) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -898,7 +940,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back(&made, piece);
-            made_now(&made, again);
+            made_now(&made, again, unripe);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
@@ -1078,8 +1120,9 @@ mod tests {
         };
         let ripe = Ripe { started: 10, finished: 10, ahead: 1 };
         // Fill block 1 with two 4 MiB pieces, plus block 2 as empty ripe spare.
-        let (p1, b1, _) = pool.take_ripe(4 << 20, 65536, 100, 10, ripe, &mut dropped, make).unwrap();
-        let (p2, b2, _) = pool.take_ripe(4 << 20, 65536, 100, 10, ripe, &mut dropped, make).unwrap();
+        let (p1, b1, _, u1) = pool.take_ripe(4 << 20, 65536, 100, 10, ripe, &mut dropped, make).unwrap();
+        let (p2, b2, _, u2) = pool.take_ripe(4 << 20, 65536, 100, 10, ripe, &mut dropped, make).unwrap();
+        assert!(!u1 && !u2, "ripe blocks must report unripe=false");
         assert_eq!(b1, 1);
         assert_eq!(b2, 1, "second piece must pack into partially filled block 1, not empty spare 2");
 
@@ -1247,5 +1290,34 @@ mod tests {
             list.Close()
         };
         assert!(pooled_close.is_ok(), "D3D12 must accept ALIASING barriers on pooled placed textures: {pooled_close:?}");
+    }
+
+    #[test]
+    fn tiny_4k_eligibility_and_unripe_flag() {
+        assert!(eligible_tiny_4k(4096, 4096));
+        assert!(eligible_tiny_4k(1024, 4096));
+        assert!(!eligible_tiny_4k(8192, 4096));
+        assert!(!eligible_tiny_4k(32768, 4096));
+        assert!(!eligible_tiny_4k(4096, 65536));
+        assert!(!eligible_tiny_4k(0, 4096));
+        assert!(!eligible_tiny_4k(u64::MAX, 4096));
+
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, BLOCK, REST);
+        let mut dropped = Vec::new();
+        let made = std::cell::Cell::new(0u64);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        // Submission 5 in flight (finished=4): freshly created block is unripe (`made=5 > finished=4`).
+        let (_, _, _, unripe) = pool
+            .take_ripe(4 << 20, 65536, 0, 4, Ripe { started: 5, finished: 4, ahead: 1 }, &mut dropped, make)
+            .unwrap();
+        assert!(unripe, "piece cut from brand-new block while submission 5 is in flight must report unripe=true");
+        // Once submission 5 finishes, the same block is ripe.
+        let (_, _, _, unripe2) = pool
+            .take_ripe(4 << 20, 65536, 0, 5, Ripe { started: 6, finished: 5, ahead: 1 }, &mut dropped, make)
+            .unwrap();
+        assert!(!unripe2, "piece cut from block after its making submission finished must report unripe=false");
     }
 }

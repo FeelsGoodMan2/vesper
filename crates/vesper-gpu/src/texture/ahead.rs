@@ -343,8 +343,10 @@ impl Worker {
             for job in &jobs {
                 job.staging.refresh();
             }
-            let (ready, empty): (Vec<Arc<Job>>, Vec<Arc<Job>>) =
-                jobs.into_iter().partition(|job| job.staging.is_populated());
+            let guard_zero = crate::texture::guard_zero_flips();
+            let (ready, empty): (Vec<Arc<Job>>, Vec<Arc<Job>>) = jobs
+                .into_iter()
+                .partition(|job| !should_abort_unpopulated(job.staging.is_populated(), guard_zero));
             if !empty.is_empty() {
                 abort_batch(empty);
             }
@@ -435,6 +437,14 @@ impl Job {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+}
+
+/// Whether an unpopulated ahead upload job should be aborted without flipping.
+/// Gated behind `VESPER_GUARD_ZERO_FLIPS` (`guard_zero`) so default runs never
+/// loop neutral-placeholder requeues on partly-mapped zero-first-page textures.
+#[inline]
+fn should_abort_unpopulated(populated: bool, guard_zero: bool) -> bool {
+    guard_zero && !populated
 }
 
 /// Aborts jobs whose refresh produced no real texels or whose copy failed:
@@ -675,6 +685,10 @@ mod tests {
 
     #[test]
     fn unmapped_zero_ahead_job_aborts_without_flipping() {
+        assert!(should_abort_unpopulated(false, true));
+        assert!(!should_abort_unpopulated(true, true));
+        assert!(!should_abort_unpopulated(false, false));
+        assert!(!should_abort_unpopulated(true, false));
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree, MEM_RELEASE};
         if crate::host::host().is_none() {
             return;
@@ -704,9 +718,10 @@ mod tests {
         job.on_empty(move || {
             let _ = tx.send("empty");
         });
-        send(&job);
+        // Directly verify `abort_batch` semantics regardless of `VESPER_GUARD_ZERO_FLIPS` env default.
+        abort_batch(vec![job.clone()]);
         let got = rx.recv_timeout(std::time::Duration::from_secs(10));
-        assert_eq!(got, Ok("empty"), "unpopulated ahead job must abort without flipping");
+        assert_eq!(got, Ok("empty"), "aborted ahead job must notify on_empty without flipping");
         assert!(!there(texture), "aborted texture must not report DONE");
         assert_eq!(copy.ahead.load(Relaxed), NONE, "aborted texture must reset to NONE");
         // Late `then` callback after abort must not run.

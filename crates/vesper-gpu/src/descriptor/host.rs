@@ -2645,7 +2645,7 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
-        let after = if show_new_later() && !crate::pool::fresh_unreused(job.texture()) {
+        let after = if show_new_later() && crate::pool::from_unripe_block(job.texture()) {
             crate::pool::begun_before(job.texture()).unwrap_or(0)
         } else {
             0

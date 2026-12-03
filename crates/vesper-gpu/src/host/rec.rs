@@ -435,7 +435,13 @@ fn normalize_sync(sync: D3D12_BARRIER_SYNC, access: D3D12_BARRIER_ACCESS) -> D3D
         return D3D12_BARRIER_SYNC_ALL;
     }
     if access == D3D12_BARRIER_ACCESS_COMMON {
-        // `ACCESS_COMMON` is compatible with any valid non-zero, non-SPLIT sync.
+        // `D3D12Core.dll` rejects `CLEAR_UNORDERED_ACCESS_VIEW` (`0x8000`),
+        // `EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO` (`0x4000`),
+        // and RTAS build/copy (`0x800000 | 0x1000000`) paired with `ACCESS_COMMON`.
+        const COMMON_DISALLOWED_SYNC: i32 = 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000;
+        if (s & COMMON_DISALLOWED_SYNC) != 0 {
+            return D3D12_BARRIER_SYNC_ALL;
+        }
         return D3D12_BARRIER_SYNC(s);
     }
     let mut union_allowed = 0i32;
@@ -987,13 +993,21 @@ mod tests {
                 ),
                 AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
             },
-            // Narrowed texture acquire/release (`ALL_SHADING | COPY | RT | DS`, `0x1260`) -> RT
+            // Narrowed texture acquire/release (`ALL_SHADING | COPY | RESOLVE | RT | DS`, `0x1660`) -> RT
             D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
                     | D3D12_BARRIER_SYNC_COPY
+                    | D3D12_BARRIER_SYNC_RESOLVE
                     | D3D12_BARRIER_SYNC_RENDER_TARGET
                     | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
                 SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+            // Defensive promotion: `CLEAR_UAV` + `ACCESS_COMMON` normalizes to `SYNC_ALL`.
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
                 AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             },
