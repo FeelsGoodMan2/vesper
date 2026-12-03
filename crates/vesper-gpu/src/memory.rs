@@ -148,18 +148,43 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+/// Default active fault-mapped page cap when rolling reclaim credit is active
+/// (`4096 * 64 KiB = 256 MiB`, bounded further by `VESPER_BVH_MAX_MB`).
+const FAULTS_ACTIVE_DEFAULT: usize = 4096;
 
-/// Lifetime cap on fault-mapped pages (`VESPER_BVH_FAULTS_ALL`, falling back
-/// to `VESPER_MEMORY_FAULTS_ALL`; unset: [`FAULTS_ALL`] = 2048). Raising this
-/// wastes VRAM and host RAM on stray addresses from corrupted dynamic BVHs.
+/// Whether retired fault-mapped BVH pages credit back `self.faulted` so HW RT
+/// never permanently stops mapping pages after long gameplay sessions
+/// (`VESPER_RT_FAULT_ROLLING=0` restores the legacy monotonic lifetime cap).
+fn rt_fault_rolling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_RT_FAULT_ROLLING").is_none_or(|v| v != "0"))
+}
+
+/// Whether `named_in_upload` reads each referenced BLAS header and pre-maps its
+/// full committed page span instead of only page 0 (`VESPER_BLAS_PREMAP_FULL=0`
+/// reverts to page 0 only).
+fn blas_premap_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_BLAS_PREMAP_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Cap on fault-mapped pages (`VESPER_BVH_FAULTS_ALL`, falling back to
+/// `VESPER_MEMORY_FAULTS_ALL`). With rolling reclaim credit active (default),
+/// this bounds simultaneously active faulted pages (`4096` = 256 MiB); with
+/// `VESPER_RT_FAULT_ROLLING=0`, it acts as the legacy lifetime cap (`2048`).
 fn faults_all() -> usize {
     static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| {
+        let default = if rt_fault_rolling() {
+            FAULTS_ACTIVE_DEFAULT
+        } else {
+            FAULTS_ALL
+        };
         std::env::var("VESPER_BVH_FAULTS_ALL")
             .or_else(|_| std::env::var("VESPER_MEMORY_FAULTS_ALL"))
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(FAULTS_ALL)
+            .unwrap_or(default)
             .clamp(256, 32768)
     })
 }
@@ -191,6 +216,9 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// True if this page was mapped via GPU fault reporting (`take_faults`), so
+    /// reclaiming it credits back `Memory::faulted` under rolling accounting.
+    from_fault: bool,
 }
 
 /// A packed structure the builder came to.
@@ -628,6 +656,9 @@ impl Memory {
         let Some(held) = self.pages.remove(&page) else {
             return;
         };
+        if held.from_fault && rt_fault_rolling() {
+            self.faulted = self.faulted.saturating_sub(1);
+        }
         self.clear_dir(page);
         self.clear_va(page);
         self.retiring.push_back((self.frame.saturating_add(RETIRE_FRAMES), held.copy, held.at));
@@ -757,7 +788,17 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(
             page,
-            Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, used: self.frame, owners: 0, theirs: false },
+            Held {
+                at,
+                copy,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                used: self.frame,
+                owners: 0,
+                theirs: false,
+                from_fault: false,
+            },
         );
         self.order.push(page);
         let offset = at as u64 - self.copies[copy].span().0;
@@ -1120,6 +1161,9 @@ impl Memory {
                 if self.map(page) {
                     made += 1;
                     self.faulted += 1;
+                    if let Some(held) = self.pages.get_mut(&page) {
+                        held.from_fault = true;
+                    }
                     self.bring(page, page + 1);
                 }
             } else {
@@ -1186,6 +1230,7 @@ impl Memory {
         let mut last_page = u64::MAX;
         let mut seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
             std::collections::HashSet::default();
+        let premap_full = blas_premap_full();
         for &word in words {
             // Bit-exact equivalent of `word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word)`.
             if (word & 0xFFFF_FFE0_0000_00FF) == 0 && word >= (1 << 32) {
@@ -1194,8 +1239,28 @@ impl Memory {
                     continue;
                 }
                 last_page = page;
+                let mut end = page;
                 if seen.insert(page) && self.map(page) {
-                    self.bring(page, page + 1);
+                    end = page + 1;
+                }
+                if premap_full && crate::texture::committed(word as *const u8, 8) {
+                    let mut header = [0u8; 8];
+                    crate::host::copy_mapped(header.as_mut_ptr(), word as *const u8, 8, false);
+                    if let Some(blas_len) = blas_premap_len(u64::from_le_bytes(header)) {
+                        let last = (word.saturating_add(blas_len) - 1) / PAGE;
+                        for p in (page + 1)..=last {
+                            if !seen.insert(p) {
+                                continue;
+                            }
+                            if !self.map(p) {
+                                break;
+                            }
+                            end = end.max(p + 1);
+                        }
+                    }
+                }
+                if end > page {
+                    self.bring(page, end);
                 }
             }
         }
@@ -1538,6 +1603,17 @@ fn packed_len(header: u64) -> Option<u64> {
     // builder's own program of a structure's size stores one more.
     let len = (nodes + 1) * 64;
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
+}
+
+/// Byte span of a bottom-level acceleration structure (packed or unpacked) for
+/// `named_in_upload` full-BLAS pre-mapping, clamped to 16 MiB.
+fn blas_premap_len(header: u64) -> Option<u64> {
+    const MAX_PREMAP: u64 = 16 << 20;
+    let (version, nodes) = (header as u32, header >> 32);
+    let marks = version >> 16;
+    let len = nodes.checked_add(1)?.checked_mul(64)?;
+    (version & 0xFFFF == 6 && marks & 0x8000 == 0x8000 && nodes > 0 && len <= MAX_PREMAP)
+        .then_some(len)
 }
 
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
@@ -2118,5 +2194,18 @@ mod tests {
         assert_eq!(reclaim_next_allowed(100, 256, 256), 100 + RECLAIM_BACKOFF_FRAMES);
         assert_eq!(reclaim_next_allowed(100, 270, 256), 100 + RECLAIM_BACKOFF_FRAMES);
         assert_eq!(reclaim_next_allowed(u64::MAX, 256, 256), 0);
+    }
+
+    #[test]
+    fn blas_premap_len_parses_packed_and_unpacked_blas_headers() {
+        let hdr = |version: u32, nodes: u32| u64::from(version) | (u64::from(nodes) << 32);
+        // Packed BLAS (`0x8100`) and unpacked BLAS (`0x8000`).
+        assert_eq!(blas_premap_len(hdr(0x8102_0006, 2047)), Some(2048 * 64));
+        assert_eq!(blas_premap_len(hdr(0x8002_0006, 4095)), Some(4096 * 64));
+        // Top-level (`0x0000`), wrong version, zero nodes, or > 16 MiB rejected.
+        assert_eq!(blas_premap_len(hdr(0x0000_0006, 64)), None);
+        assert_eq!(blas_premap_len(hdr(0x8002_0007, 64)), None);
+        assert_eq!(blas_premap_len(hdr(0x8002_0006, 0)), None);
+        assert_eq!(blas_premap_len(hdr(0x8002_0006, 1 << 20)), None);
     }
 }

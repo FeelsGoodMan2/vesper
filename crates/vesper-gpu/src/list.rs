@@ -1488,14 +1488,45 @@ extern "system" fn copy_texture_region(
             _ => 2,
         });
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
-            // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            // One a list uploaded with real texels, or a draw already sampled,
+            // holds the title's. An unpopulated staged entry on a fresh `over == 2`
+            // destination (e.g. ped decoration atlas) must be zeroed rather than
+            // seeded from unrelated title memory, with a D3D12 aliasing barrier
+            // when the destination lives in a shared pool/tiled heap.
+            let unpopulated_or_unstaged = !crate::texture::is_staged(dst.resource)
+                || !crate::resource::has_held_texels(dst.resource, 0);
+            if over == 2 && !list.used(dst.resource as usize) && unpopulated_or_unstaged {
+                crate::texture::unstage(dst.resource);
                 if let Some(host) = crate::host::host() {
+                    if crate::resource::made_copy(dst.resource)
+                        .is_some_and(|c| c.pooled || c.tiled.is_some())
+                    {
+                        use windows::Win32::Graphics::Direct3D12::{
+                            D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
+                            D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        };
+                        let barrier = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Aliasing: std::mem::ManuallyDrop::new(
+                                    D3D12_RESOURCE_ALIASING_BARRIER {
+                                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                        // SAFETY: a borrowed pointer the barrier never releases.
+                                        pResourceAfter: unsafe { std::mem::transmute_copy(to) },
+                                    },
+                                ),
+                            },
+                        };
+                        // SAFETY: an open command list and a live placed/tiled resource.
+                        unsafe { list.list.barriers(&[barrier]) };
+                    }
                     if src.kind == FOOTPRINT {
-            ensure_state(list, dst.resource, COPY_DEST);
-        } else {
-            ensure_states(list, &[(src.resource, COPY_SOURCE), (dst.resource, COPY_DEST)]);
-        }
+                        ensure_state(list, dst.resource, COPY_DEST);
+                    } else {
+                        ensure_states(list, &[(src.resource, COPY_SOURCE), (dst.resource, COPY_DEST)]);
+                    }
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }

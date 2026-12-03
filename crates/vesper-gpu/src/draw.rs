@@ -3135,7 +3135,26 @@ impl State {
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
-        if crate::host::aside::on() {
+        if crate::host::refresh_order::enabled() {
+            if crate::host::aside::on() {
+                let heap_id = heap.id;
+                let coming = crate::host::aside::begin(move || {
+                    crate::descriptor::with_heap(heap_id, |heap| {
+                        // The list retains the original stride buffer. A newly
+                        // allocated heap at the same CPU address has another one.
+                        heap.host()
+                            .filter(|h| !per_heap || h.strides_gpu() == Some(gpu))
+                            .map(|h| heap_buffer_pass(heap, h, frame))
+                    })
+                        .flatten()
+                        .unwrap_or_default()
+                });
+                crate::host::refresh_order::enqueue_coming(coming);
+            } else {
+                let _refresh_guard = crate::host::refresh_order::enter_pass();
+                crate::host::refresh_order::enqueue_ready(heap_buffer_pass(heap, host, frame));
+            }
+        } else if crate::host::aside::on() {
             let heap_id = heap.id;
             list.refreshes_coming(move || {
                 crate::descriptor::with_heap(heap_id, |heap| {
@@ -3188,15 +3207,6 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        let budget = if bake && left > 0 {
-            // What a bake may read must be there now: up to 96 MiB (enough for
-            // all character skin inputs without multi-hundred-ms frame stalls).
-            (left, 96 << 20)
-        } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
-        } else {
-            return;
-        };
         let Some(heap) = self
             .heaps
             .iter()
@@ -3209,13 +3219,26 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
-        let bake = bake && left > 0;
-        if bake && bake_exact() {
-            // Ensure any async ahead-uploads (`VESPER_UPLOAD_AHEAD=1`) have
-            // finished and flipped their host slots before `PS_BakeDecorations`
-            // samples character skin/decoration inputs.
+        if has_bake && bake_exact() {
+            // Even if this frame's extra bake upload ms budget is spent, sync
+            // title descriptor copies, wait for any async copy-queue uploads,
+            // and flush ready slot flips so `PS_BakeDecorations` never samples
+            // unflipped placeholder descriptors.
+            crate::descriptor::sync_heaps();
             crate::texture::ahead::wait_all();
+            host.texture_views_remade();
+            host.texture_slots_flip();
         }
+        let budget = if bake && left > 0 {
+            // What a bake may read must be there now: up to 96 MiB (enough for
+            // all character skin inputs without multi-hundred-ms frame stalls).
+            (left, 96 << 20)
+        } else if first && early_ms > 0 {
+            (early_ms, 64 << 20)
+        } else {
+            return;
+        };
+        let bake = bake && left > 0;
         // Note: do NOT skip subsequent bakes in the same frame via `BAKE_SERVED`
         // alone, because aliased virtual-address writes (`blocks_shown_elsewhere`)
         // can overwrite skin/decoration source bytes between bake draws without
@@ -3402,16 +3425,26 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
+        let _order_guard = crate::texture::submit_order::enter_pass();
         let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
-        // (Those that are due later after all that are due.)
         let on_time = due.len();
+        // During a bake, prioritize freshly remapped (`frame+1`) and `recheck`
+        // slots *ahead* of stale streaming backlog so the bake budget reaches
+        // character skin/tattoo inputs before timing out.
+        let mut ahead_count = 0usize;
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let mut prioritized: Vec<(u32, u64)> = ahead
+                .into_iter()
+                .filter(|(index, _)| !known.contains(index))
+                .collect();
+            ahead_count = prioritized.len();
+            prioritized.extend(due);
+            due = prioritized;
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -3427,15 +3460,11 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
-        static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second; `VESPER_TEXTURE_LOOK_MS` counts by the frame's time.)
+        let frame_time = frame_ms(frame, now);
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
-            None => (4000 / took).clamp(16, 256),
+            Some(ms) => (ms / frame_time).clamp(1, 256),
+            None => (4000 / frame_time).clamp(16, 256),
         };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -3478,10 +3507,11 @@ impl State {
             std::time::Duration::from_millis(crate::live_controls::tex_stage_ms())
         };
         let catchup = crate::live_controls::tex_catchup();
-        let (per_frame, span) = if !bench_loading && catchup && on_time >= 1024 && !critical {
+        let full_catchup = !room && catchup_when_full() && on_time >= 512;
+        let (per_frame, span) = if !bench_loading && catchup && (on_time >= 1024 || full_catchup) && !critical {
             (
                 per_frame.saturating_add(per_frame / 2),
-                span.saturating_add(span / 2).min(std::time::Duration::from_millis(10)),
+                span.saturating_add(span / 2).min(std::time::Duration::from_millis(if full_catchup { 12 } else { 10 })),
             )
         } else {
             (per_frame, span)
@@ -3518,7 +3548,7 @@ impl State {
                 served = false;
                 break;
             }
-            let early_bake_look = baking && pos >= on_time;
+            let early_bake_look = baking && pos < ahead_count;
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -3547,19 +3577,47 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    // When a bake pulls a recheck slot ahead of its scheduled
-                    // due frame and it has not changed yet, preserve its
-                    // existing schedule/look count so multi-bake frames never
-                    // prematurely exhaust `RECHECK_FRAMES`.
-                    if !early_bake_look {
-                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                            Some(wait) => {
-                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // During a bake, never skip a slot that is still pointing
+                    // at a placeholder (`!texture_slot_made_from`): if its host
+                    // texture already holds texels, mirror it immediately; else
+                    // fall through so it uploads right now.
+                    let needs_bake_upload = if baking
+                        && let Some(handle) = heap.handle(index)
+                        && !host.texture_slot_made_from(index, handle)
+                    {
+                        let ready = match crate::descriptor::view(handle) {
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                let first = crate::resource::first_mip(&desc);
+                                crate::resource::placed_known(address, &resource)
+                                    .is_some_and(|tex| crate::resource::has_held_texels(tex, first))
                             }
-                            None => host.texture_slot_done(index, write, None),
+                            _ => true,
+                        };
+                        if ready {
+                            let _ = host.mirror(index, handle, true);
+                            false
+                        } else {
+                            true
                         }
+                    } else {
+                        false
+                    };
+                    if !needs_bake_upload {
+                        // When a bake pulls a recheck slot ahead of its scheduled
+                        // due frame and it has not changed yet, preserve its
+                        // existing schedule/look count so multi-bake frames never
+                        // prematurely exhaust `RECHECK_FRAMES`.
+                        if !early_bake_look {
+                            match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                                Some(wait) => {
+                                    host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                                }
+                                None => host.texture_slot_done(index, write, None),
+                            }
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3638,31 +3696,44 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VESPER_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut used_first_upload_reserve = false;
             if !room && !baking {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
-                    refused += 1;
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                    let est_bytes = there.unwrap_or(64 << 10).max(64 << 10);
+                    let admitted = allow_first_upload_reserve(
+                        est_bytes,
+                        crate::host::now_ms(),
+                        crate::host::host().and_then(|h| h.video_memory()),
+                    );
+                    if admitted {
+                        used_first_upload_reserve = true;
+                    } else {
+                        refused += 1;
+                        if full_card_pass() {
+                            // Held back for the frames of about four seconds
+                            // (`most`), or until the card has room; the pass
+                            // goes on, within a count that bounds one pass.
+                            host.texture_slot_held(index, write, frame + most);
+                            if refused > 1024 {
+                                break;
+                            }
+                        } else if refused > 256 {
                             break;
                         }
-                    } else if refused > 256 {
-                        break;
+                        continue;
                     }
-                    continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if !used_first_upload_reserve {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // (`VESPER_RESIDENCY=1`: no new host texture or staging while
@@ -3755,9 +3826,7 @@ impl State {
                 if let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
-                if let Taken::New(job) = ahead {
-                    crate::texture::ahead::send(job);
-                }
+                job.on_empty(move || crate::descriptor::host::requeue_slot_now(index));
             }
             let late = late && ahead.is_none();
             if let Some(view) = &view
@@ -3855,6 +3924,7 @@ impl State {
             // size for good.)
             let memory = if again.is_none() && heap_recheck() {
                 crate::texture::staged_memory(resource)
+                    .or_else(|| crate::texture::title_span(resource, first))
             } else {
                 None
             };
@@ -3872,8 +3942,23 @@ impl State {
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    if let Some(ahead) = &ahead {
+                        use crate::texture::ahead::Taken;
+                        let (Taken::New(job) | Taken::Known(job)) = ahead;
+                        let job_clone = job.clone();
+                        job.then(move || {
+                            let (fp, is_zero) = job_clone.detiled_fingerprint();
+                            if fp != 0 {
+                                let fast_due = is_zero.then(|| crate::frame::current() + 4);
+                                crate::descriptor::host::update_recheck_print(index, write, fp, fast_due);
+                            }
+                        });
+                    }
                 }
                 None => host.texture_slot_done(index, write, again),
+            }
+            if let Some(crate::texture::ahead::Taken::New(job)) = &ahead {
+                crate::texture::ahead::send(job);
             }
         }
         if baking && served {
@@ -6515,6 +6600,79 @@ fn look_ms() -> Option<u64> {
     })
 }
 
+/// Per-5-second rolling VRAM headroom strictly for brand-new (never-uploaded)
+/// textures when VRAM sits above the soft line (`VESPER_TEXTURE_FIRST_UPLOAD_MB`,
+/// default `128` MiB; `0` disables). Bounded by a hard 94% VRAM ceiling so
+/// WDDM eviction never thrashes.
+fn first_upload_reserve_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VESPER_TEXTURE_FIRST_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Whether texture pass catchup stays active while VRAM is at the soft line so
+/// resident updates and eviction of away slots drain faster
+/// (`VESPER_TEXTURE_CATCHUP_FULL=0` disables).
+fn catchup_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_TEXTURE_CATCHUP_FULL").is_none_or(|v| v != "0"))
+}
+
+struct FirstUploadWindow {
+    window_start_ms: u64,
+    spent_bytes: u64,
+}
+
+impl FirstUploadWindow {
+    const WINDOW_MS: u64 = 5_000;
+    const HARD_VRAM_PCT: u64 = 94;
+
+    const fn new() -> Self {
+        Self {
+            window_start_ms: 0,
+            spent_bytes: 0,
+        }
+    }
+
+    fn try_admit(&mut self, bytes: u64, now_ms: u64, limit_bytes: u64, vram: Option<[u64; 4]>) -> bool {
+        if limit_bytes == 0 {
+            return false;
+        }
+        if let Some([budget, used, ..]) = vram
+            && budget > 0
+            && used.saturating_add(bytes) > budget / 100 * Self::HARD_VRAM_PCT
+        {
+            return false;
+        }
+        if self.window_start_ms == 0 || now_ms.saturating_sub(self.window_start_ms) >= Self::WINDOW_MS {
+            self.window_start_ms = now_ms.max(1);
+            self.spent_bytes = 0;
+        }
+        if self.spent_bytes.saturating_add(bytes) > limit_bytes {
+            return false;
+        }
+        self.spent_bytes = self.spent_bytes.saturating_add(bytes);
+        true
+    }
+}
+
+fn allow_first_upload_reserve(bytes: u64, now_ms: u64, vram: Option<[u64; 4]>) -> bool {
+    let limit = first_upload_reserve_bytes();
+    if limit == 0 {
+        return false;
+    }
+    static WINDOW: std::sync::Mutex<FirstUploadWindow> = std::sync::Mutex::new(FirstUploadWindow::new());
+    WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_admit(bytes, now_ms, limit, vram)
+}
+
 /// The milliseconds of a frame lately (a mean over the last frames), from
 /// the pass's frame number and clock.
 fn frame_ms(frame: u64, now: u64) -> u64 {
@@ -6650,5 +6808,21 @@ mod record_hash_tests {
         cache.clear_all();
         assert!(cache.changed(false, 2, super::ROOT_TABLE, 0x2000));
         assert!(cache.changed(true, 2, super::ROOT_TABLE, 0x2000));
+    }
+
+    #[test]
+    fn first_upload_reserve_bounds_window_and_respects_vram_ceiling() {
+        let mut w = super::FirstUploadWindow::new();
+        let limit = 16 << 20;
+        let vram_ok = Some([16_000 << 20, 14_400 << 20, 0, 0]); // 90% < 94%
+        let vram_crit = Some([16_000 << 20, 15_200 << 20, 0, 0]); // 95% > 94%
+
+        assert!(!w.try_admit(4 << 20, 1000, 0, vram_ok));
+        assert!(!w.try_admit(4 << 20, 1000, limit, vram_crit));
+        assert!(w.try_admit(10 << 20, 1000, limit, vram_ok));
+        assert!(w.try_admit(6 << 20, 2000, limit, vram_ok));
+        assert!(!w.try_admit(1 << 20, 3000, limit, vram_ok), "exceeds 5s window");
+        // After 5 seconds, window resets cleanly.
+        assert!(w.try_admit(8 << 20, 6001, limit, vram_ok));
     }
 }

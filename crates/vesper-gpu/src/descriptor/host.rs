@@ -556,6 +556,23 @@ pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
 }
 
+/// Updates a slot's stored recheck fingerprint (and optionally moves its due
+/// frame forward when an all-zero buffer was uploaded) from the actual bytes
+/// detiled by an async upload, eliminating the race between main-thread
+/// fingerprinting and worker-thread detiling.
+pub(crate) fn update_recheck_print(index: u32, write: u64, print: u64, fast_due: Option<u64>) {
+    let _ = super::with_view_heap(|h| h.texture_slot_update_print(index, write, print, fast_due));
+}
+
+/// Re-queues `index` into the active texture queue for `frame + 1` (used when
+/// an async texture upload aborts without populating texels).
+pub(crate) fn requeue_slot_now(index: u32) {
+    let frame = crate::frame::current();
+    let _ = super::with_view_heap(|h| {
+        h.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(index, frame, frame + 1);
+    });
+}
+
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
 pub(crate) static FLIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -718,6 +735,7 @@ impl Spans {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(&at, &(old_end, _))| old_end > start && at < end)
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -1345,6 +1363,22 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+        }
+    }
+
+    /// Updates the stored recheck fingerprint of slot `index` once the actual
+    /// upload bytes are known; optionally pulls `due` earlier (e.g. fast retry
+    /// when a committed texture was still all-zero at upload time).
+    fn update_print(&mut self, index: u32, write: u64, print: u64, fast_due: Option<u64>) {
+        if let Some(w) = self.same(index, write)
+            && w.checked.2 != 0
+        {
+            w.checked.2 = print;
+            if let Some(due) = fast_due
+                && due < w.due
+            {
+                w.due = due;
+            }
         }
     }
 
@@ -2191,6 +2225,14 @@ impl HostHeap {
         textures.recheck(index, write, due, at, print, looks, uploaded);
     }
 
+    /// See [`TextureQueue::update_print`].
+    pub(crate) fn texture_slot_update_print(&self, index: u32, write: u64, print: u64, fast_due: Option<u64>) {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_print(index, write, print, fast_due);
+    }
+
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
@@ -2675,11 +2717,12 @@ impl HostHeap {
                     continue;
                 }
             }
-            // For a mip-upgrade flip (`f.late.is_none()`), never switch away from a
-            // valid coarser mip if the new mip-0 upload was skipped, deferred, or read
-            // all zeros at submission time (`has_held_texels` is false): re-queue the
-            // slot so it retries and flips only once mip 0 holds real detiled texels.
-            if f.late.is_none()
+            // Never flip away from a placeholder or valid coarser mip onto a
+            // placed CPU-filled texture whose upload was skipped, deferred, or
+            // left unpopulated (`has_held_texels` is false): re-queue the slot
+            // so it retries and flips only once real detiled texels have landed.
+            let check_held = f.late.is_none() || crate::texture::guard_zero_flips();
+            if check_held
                 && let View::Placed(false, resource, desc) = &view
                 && resource[0] != 1
             {
@@ -2687,6 +2730,8 @@ impl HostHeap {
                 let first = crate::resource::first_mip(desc);
                 if let Some(tex) = crate::resource::placed_known(address, resource)
                     && crate::resource::title_fills(tex)
+                    && !crate::texture::host_wrote(tex as usize)
+                    && crate::resource::alias_of(tex).is_none()
                     && !crate::resource::has_held_texels(tex, first)
                 {
                     let frame = crate::frame::current();
@@ -5274,9 +5319,92 @@ fn fits(
     if let Some(format) = format
         && !typeless
     {
+        if view != own {
+            once!(
+                view,
+                own,
+                "same-family view format cast forced to resource format on typed texture"
+            );
+        }
         *format = d.Format;
     }
     true
+}
+
+/// Builds a default whole-texture SRV description in `format` matching `own`'s
+/// dimension/array/sample layout (required when creating a default SRV of a
+/// `_TYPELESS` host resource where passing `None` to `CreateShaderResourceView`
+/// is invalid in D3D12).
+fn default_srv_desc(own: &D3D12_RESOURCE_DESC, format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mips = u32::from(own.MipLevels).max(1);
+    let array = u32::from(own.DepthOrArraySize).max(1);
+    let ms = own.SampleDesc.Count > 1;
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match own.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if array > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips,
+                FirstArraySlice: 0,
+                ArraySize: array,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        _ if ms && array > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV {
+                FirstArraySlice: 0,
+                ArraySize: array,
+            };
+        }
+        _ if ms => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            desc.Anonymous.Texture2DMS = D3D12_TEX2DMS_SRV::default();
+        }
+        _ if array > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips,
+                FirstArraySlice: 0,
+                ArraySize: array,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        _ => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: mips,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+    }
+    desc
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5494,6 +5622,24 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                // When the host texture was created typeless (for same-family
+                // SRV casting), fill in the title's original typed format if
+                // the title passed a null SRV desc or `DXGI_FORMAT_UNKNOWN`.
+                match &mut desc {
+                    Some(d) if d.Format == DXGI_FORMAT_UNKNOWN => {
+                        if let Some(vf) = crate::resource::view_format(resource) {
+                            d.Format = DXGI_FORMAT(vf as i32);
+                        }
+                    }
+                    None => {
+                        if let Some(vf) = crate::resource::view_format(resource) {
+                            // SAFETY: a live resource.
+                            let own = unsafe { texture.GetDesc() };
+                            desc = Some(default_srv_desc(&own, DXGI_FORMAT(vf as i32)));
+                        }
+                    }
+                    _ => {}
+                }
                 if !fits(
                     texture,
                     copy.castable_formats(),
@@ -5512,20 +5658,9 @@ fn make_twinned(
                 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
-                    // The texture's own view (the title gave none): all of it.
-                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: 5768,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: 0,
-                                MipLevels: u32::MAX,
-                                PlaneSlice: 0,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    };
+                    let fmt = crate::resource::view_format(resource)
+                        .map_or(own.Format, |vf| DXGI_FORMAT(vf as i32));
+                    let whole = default_srv_desc(&own, fmt);
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
                 }
                 if copy.base > 0
@@ -8424,5 +8559,75 @@ mod track3_descriptor_tests {
         bump_list_views_gen();
         let after = LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire);
         assert!(after > before);
+    }
+
+    #[test]
+    fn spans_rule_start_does_not_evict_non_overlapping_neighbours() {
+        let mut spans = Spans { rule: Rule::Start, ..Default::default() };
+        // Two small (< 4 KiB) textures placed within HEAD (4096 B) of each
+        // other with disjoint byte ranges: [0xb4945e300, 0xb4945e600) and
+        // [0xb4945f000, 0xb4945f300) (2560 B gap).
+        assert!(spans.note(100, 0xb4945e300, 0xb4945e600, true).is_empty());
+        let stale = spans.note(200, 0xb4945f000, 0xb4945f300, true);
+        assert!(stale.is_empty(), "non-overlapping sub-4KiB neighbour must not be evicted: {stale:?}");
+        assert_eq!(spans.slots_at(0xb4945e300), vec![100]);
+        assert_eq!(spans.slots_at(0xb4945f000), vec![200]);
+
+        // An actually overlapping span inside HEAD must evict the older span.
+        let stale = spans.note(300, 0xb4945e400, 0xb4945e800, true);
+        assert_eq!(stale, vec![100]);
+        assert!(spans.slots_at(0xb4945e300).is_empty());
+        assert_eq!(spans.slots_at(0xb4945f000), vec![200]);
+
+        // Same start with a different size must also replace the older span.
+        let stale = spans.note(400, 0xb4945f000, 0xb4945f500, true);
+        assert_eq!(stale, vec![200]);
+        assert_eq!(spans.slots_at(0xb4945f000), vec![400]);
+    }
+
+    #[test]
+    fn typeless_sampled_textures_preserve_same_family_srv_casts() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::resource::typeless_textures() {
+            return;
+        }
+        // Create placed BC7_UNORM (98) and BC5_UNORM (83) textures and verify
+        // their host resources are typeless and preserve same-family SRV casts
+        // (BC7_UNORM <-> BC7_UNORM_SRGB, BC5_UNORM <-> BC5_SNORM) cleanly.
+        for (create_fmt, typeless_fmt, cast_a, cast_b) in [
+            (98u32, 97i32, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB),
+            (83u32, 82i32, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM),
+        ] {
+            let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, create_fmt, 1, 0, 0x105, 0, 0];
+            let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+            // SAFETY: private allocation for test texture backing memory.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!at.is_null());
+            let tex = crate::resource::texture_at(at as u64, &desc).unwrap();
+            let copy = crate::resource::host_copy(tex).unwrap();
+            // SAFETY: live resource.
+            let host_desc = unsafe { copy.texture.GetDesc() };
+            assert_eq!(host_desc.Format.0, typeless_fmt);
+
+            let mut a = cast_a;
+            let mut b = cast_b;
+            assert!(fits(&copy.texture, copy.castable_formats(), Some(&mut a), false));
+            assert!(fits(&copy.texture, copy.castable_formats(), Some(&mut b), false));
+            assert_eq!(a, cast_a, "must preserve cast A format");
+            assert_eq!(b, cast_b, "must preserve cast B format");
+
+            // Default (`None`) SRV must also succeed via `view_format`.
+            let slot = staged(false, 0).expect("staged descriptor slot");
+            assert!(make(&View::Shader(tex as usize, None), slot).is_some());
+            // Explicit SRV in cast B must succeed on hardware without device removal.
+            let srv_words = [cast_b.0 as u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+            assert!(make(&View::Shader(tex as usize, Some(srv_words)), slot).is_some());
+            // SAFETY: plain device-removed query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+        }
     }
 }

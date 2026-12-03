@@ -21,6 +21,7 @@ use windows::core::{Interface, PCWSTR, w};
 pub(crate) mod config;
 pub(crate) mod gpu_detile;
 mod heat;
+pub(crate) mod refresh_order;
 mod refresh_ranges;
 use refresh_ranges::RefreshRanges;
 pub(crate) mod reaper;
@@ -2335,16 +2336,45 @@ fn record_twin_copy(
 /// builds).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VESPER_D3D12_DRED") && !dred_faults() && !dred_light())
+    *ON.get_or_init(|| {
+        let val = std::env::var_os("VESPER_D3D12_DRED");
+        cfg!(feature = "diagnostics")
+            && crate::switch::on("VESPER_D3D12_DRED")
+            && !val.as_deref().is_some_and(|v| v == "off")
+            && !dred_faults()
+            && !dred_light()
+    })
+}
+
+fn dred_light_value(val: Option<&std::ffi::OsStr>, diagnostics: bool) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    if v == "light" {
+        return true;
+    }
+    if diagnostics || v.is_empty() || v == "0" || v == "off" || v == "faults" {
+        return false;
+    }
+    // Release builds have no diagnostics markers; fall back any enabled
+    // non-`faults` DRED value (`full`, `1`, etc.) to `light` so DRED
+    // breadcrumbs + command naming still work.
+    true
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
-/// (`VESPER_D3D12_DRED=light`): which list a removed device stopped in, at
-/// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
+/// (`VESPER_D3D12_DRED=light`, or `full`/`1` in release builds): which list a
+/// removed device stopped in, at which of its commands, and the pipelines the
+/// list binds; formatting a text for every command is what makes the whole of
+/// it slow.
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "light"))
+    *ON.get_or_init(|| {
+        dred_light_value(
+            std::env::var_os("VESPER_D3D12_DRED").as_deref(),
+            cfg!(feature = "diagnostics"),
+        )
+    })
 }
 
 /// Any of the three.
@@ -6773,6 +6803,34 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Drain any bindless heap buffer refreshes and texture uploads produced
+        // by parallel list translation (`VESPER_PARALLEL_LISTS=1`) and prepend
+        // them to `runs[0]` so earlier submissions never read unuploaded skins
+        // or stale material buffers while a later list owns the pass.
+        if !runs.is_empty() {
+            let ordered_refreshes = refresh_order::claim_for_submission();
+            let ordered_uploads = crate::texture::submit_order::claim_for_submission();
+            if !ordered_refreshes.is_empty() || !ordered_uploads.is_empty() {
+                let mut deferred = runs[0].deferred();
+                let mut prefix = Vec::with_capacity(ordered_refreshes.len() + ordered_uploads.len());
+                for (shadow, from, to) in ordered_refreshes {
+                    let from = from as usize;
+                    let to = to as usize;
+                    if deferred.ask_ranges_ready && shadow.asked_ahead() && to > from {
+                        deferred.ask_ranges.push((from, to));
+                    }
+                    if to > from {
+                        prefix.push(Step::Refresh(shadow, from, to - from));
+                    }
+                }
+                for upload in ordered_uploads {
+                    prefix.push(Step::Texture(upload));
+                }
+                if !prefix.is_empty() {
+                    deferred.copies.splice(0..0, prefix);
+                }
+            }
+        }
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -7419,155 +7477,182 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
-        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
-            return String::new();
-        };
         let mut text = String::new();
-        let mut fault_va = None;
-        // SAFETY: the outputs are the runtime's, valid while the device
-        // lives; nodes are walked as linked, histories have their counts.
-        unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
-                && fault.PageFaultVA != 0
-            {
-                let va = fault.PageFaultVA;
-                fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
-                for (what, head) in [
-                    ("inside", fault.pHeadExistingAllocationNode),
-                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
-                ] {
-                    let mut names = Vec::new();
-                    let mut node = head;
-                    while let Some(n) = node.as_ref()
-                        && names.len() < 8
-                    {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
-                            n.ObjectNameW.to_string().unwrap_or_default()
-                        };
-                        names.push(format!("{name} (type {})", n.AllocationType.0));
-                        node = n.pNext;
+        if let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() {
+            let mut fault_va = None;
+            // SAFETY: the outputs are the runtime's, valid while the device
+            // lives; nodes are walked as linked, histories have their counts.
+            unsafe {
+                if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+                    && fault.PageFaultVA != 0
+                {
+                    let va = fault.PageFaultVA;
+                    fault_va = Some(va);
+                    text.push_str(&format!("; page fault at {va:#x}"));
+                    for (what, head) in [
+                        ("inside", fault.pHeadExistingAllocationNode),
+                        ("inside freed", fault.pHeadRecentFreedAllocationNode),
+                    ] {
+                        let mut names = Vec::new();
+                        let mut node = head;
+                        while let Some(n) = node.as_ref()
+                            && names.len() < 8
+                        {
+                            let name = if n.ObjectNameW.is_null() {
+                                "unnamed".to_owned()
+                            } else {
+                                n.ObjectNameW.to_string().unwrap_or_default()
+                            };
+                            names.push(format!("{name} (type {})", n.AllocationType.0));
+                            node = n.pNext;
+                        }
+                        if !names.is_empty() {
+                            text.push_str(&format!("; {what} {names:?}"));
+                        }
                     }
-                    if !names.is_empty() {
-                        text.push_str(&format!("; {what} {names:?}"));
-                    }
+                    text.push_str(&crate::shadow::near(va));
+                    text.push_str(&crate::descriptor::host::near_heaps(va));
+                    #[cfg(feature = "diagnostics")]
+                    text.push_str(&crate::book::at_loss(va));
                 }
-                text.push_str(&crate::shadow::near(va));
-                text.push_str(&crate::descriptor::host::near_heaps(va));
-                #[cfg(feature = "diagnostics")]
-                text.push_str(&crate::book::at_loss(va));
-            }
-            // The plain output: the extended one (with marker texts) came
-            // back without stopped lists on this host.
-            if dred_faults() {
-                return text;
-            }
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
-                Ok(crumbs) => crumbs,
-                Err(e) => {
-                    text.push_str(&format!("; no breadcrumbs ({e})"));
-                    return text;
-                }
-            };
-            // Every list's progress (done/count), in the runtime's order.
-            let mut progress = Vec::new();
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
-                node = p.pNext;
-            }
-            text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
-            let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    let Some(line) = stopped_command(history, done, p.BreadcrumbCount) else {
-                        plain = p.pNext;
-                        continue;
-                    };
-                    text.push_str(&line);
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    let named = [
-                        (!p.pCommandListDebugNameW.is_null()).then(|| p.pCommandListDebugNameW.to_string().unwrap_or_default()),
-                        (!p.pCommandListDebugNameA.is_null()).then(|| {
-                            std::ffi::CStr::from_ptr(p.pCommandListDebugNameA.cast()).to_string_lossy().into_owned()
-                        }),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .unwrap_or_default();
-                    text.push_str(&format!(" of \"{named}\""));
-                    // Not one of the caller's: by the name.
-                    let (noted_by_name, bound_by_name, indirects_by_name) = list_number(&named)
-                        .and_then(|n| {
-                            let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                            let rec = all.get(&n)?;
-                            Some((
-                                {
+                // The plain output: the extended one (with marker texts) came
+                // back without stopped lists on this host.
+                if !dred_faults() {
+                    match dred.GetAutoBreadcrumbsOutput() {
+                        Err(e) => {
+                            text.push_str(&format!("; no breadcrumbs ({e})"));
+                        }
+                        Ok(crumbs) => {
+                            // Every list's progress (done/count), in the runtime's order.
+                            let mut progress = Vec::new();
+                            let mut node = crumbs.pHeadAutoBreadcrumbNode;
+                            while let Some(p) = node.as_ref() {
+                                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
+                                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                                progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
+                                node = p.pNext;
+                            }
+                            text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+                            let mut plain = crumbs.pHeadAutoBreadcrumbNode;
+                            while let Some(p) = plain.as_ref() {
+                                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                                    let history = std::slice::from_raw_parts(
+                                        p.pCommandHistory,
+                                        p.BreadcrumbCount as usize,
+                                    );
+                                    let Some(line) =
+                                        stopped_command(history, done, p.BreadcrumbCount)
+                                    else {
+                                        plain = p.pNext;
+                                        continue;
+                                    };
+                                    text.push_str(&line);
+                                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
+                                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                                    let named = [
+                                        (!p.pCommandListDebugNameW.is_null()).then(|| {
+                                            p.pCommandListDebugNameW.to_string().unwrap_or_default()
+                                        }),
+                                        (!p.pCommandListDebugNameA.is_null()).then(|| {
+                                            std::ffi::CStr::from_ptr(p.pCommandListDebugNameA.cast())
+                                                .to_string_lossy()
+                                                .into_owned()
+                                        }),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .next()
+                                    .unwrap_or_default();
+                                    text.push_str(&format!(" of \"{named}\""));
+                                    // Not one of the caller's: by the name.
+                                    let (noted_by_name, bound_by_name, indirects_by_name) =
+                                        list_number(&named)
+                                            .and_then(|n| {
+                                                let all = LIST_NOTES
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let rec = all.get(&n)?;
+                                                Some((
+                                                    {
+                                                        #[cfg(feature = "diagnostics")]
+                                                        {
+                                                            rec.notes.upgrade()
+                                                        }
+                                                        #[cfg(not(feature = "diagnostics"))]
+                                                        {
+                                                            None::<()>
+                                                        }
+                                                    },
+                                                    rec.pipelines.upgrade(),
+                                                    rec.indirects.upgrade(),
+                                                ))
+                                            })
+                                            .unwrap_or((None, None, None));
+                                    let indirects =
+                                        run.map(|r| r.indirects.clone()).or(indirects_by_name);
                                     #[cfg(feature = "diagnostics")]
-                                    {
-                                        rec.notes.upgrade()
-                                    }
+                                    let noted = run.map(|r| r.notes.clone()).or(noted_by_name);
                                     #[cfg(not(feature = "diagnostics"))]
-                                    {
-                                        None::<()>
+                                    let _ = noted_by_name;
+                                    let bound = run.map(|r| r.pipelines.clone()).or(bound_by_name);
+                                    // The k-th marker command is the k-th note.
+                                    #[cfg(feature = "diagnostics")]
+                                    let markers: Vec<(u32, String)> =
+                                        noted.map_or_else(Vec::new, |notes| {
+                                            let notes =
+                                                notes.lock().unwrap_or_else(|e| e.into_inner());
+                                            history
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, op)| {
+                                                    **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+                                                })
+                                                .zip(notes.iter())
+                                                .map(|((at, _), (note, range))| {
+                                                    let place = fault_va
+                                                        .zip(*range)
+                                                        .map(|(va, r)| fault_in(va, r));
+                                                    (
+                                                        at as u32,
+                                                        format!(
+                                                            "{note}{}",
+                                                            place.unwrap_or_default()
+                                                        ),
+                                                    )
+                                                })
+                                                .collect()
+                                        });
+                                    #[cfg(not(feature = "diagnostics"))]
+                                    let markers: Vec<(u32, String)> = Vec::new();
+                                    #[cfg(not(feature = "diagnostics"))]
+                                    let _ = fault_va;
+                                    if done > 0 {
+                                        text.push_str(&in_flight(history, &markers, done as usize));
                                     }
-                                },
-                                rec.pipelines.upgrade(),
-                                rec.indirects.upgrade(),
-                            ))
-                        })
-                        .unwrap_or((None, None, None));
-                    let indirects = run.map(|r| r.indirects.clone()).or(indirects_by_name);
-                    #[cfg(feature = "diagnostics")]
-                    let noted = run.map(|r| r.notes.clone()).or(noted_by_name);
-                    #[cfg(not(feature = "diagnostics"))]
-                    let _ = noted_by_name;
-                    let bound = run.map(|r| r.pipelines.clone()).or(bound_by_name);
-                    // The k-th marker command is the k-th note.
-                    #[cfg(feature = "diagnostics")]
-                    let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
-                        let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
-                    #[cfg(not(feature = "diagnostics"))]
-                    let markers: Vec<(u32, String)> = Vec::new();
-                    #[cfg(not(feature = "diagnostics"))]
-                    let _ = fault_va;
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    }
-                    if let Some(indirects) = indirects {
-                        text.push_str(&indirects_around(history, done as usize, &indirects));
-                    }
-                    // (Without markers a list that stopped midway says what
-                    // it may have been at only by what it binds.)
-                    if (done == 0 || markers.is_empty())
-                        && let Some(bound) = bound
-                    {
-                        let pipelines = bound.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                                    if let Some(indirects) = indirects {
+                                        text.push_str(&indirects_around(
+                                            history,
+                                            done as usize,
+                                            &indirects,
+                                        ));
+                                    }
+                                    // (Without markers a list that stopped midway says what
+                                    // it may have been at only by what it binds.)
+                                    if (done == 0 || markers.is_empty())
+                                        && let Some(bound) = bound
+                                    {
+                                        let pipelines =
+                                            bound.lock().unwrap_or_else(|e| e.into_inner());
+                                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                                    }
+                                }
+                                plain = p.pNext;
+                            }
+                        }
                     }
                 }
-                plain = p.pNext;
             }
         }
         text.push_str(&self.memory_snapshot());
@@ -13715,6 +13800,30 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // Full `title_written()` still clears everything.
         batch.title_written();
         assert!(batch.ahead.is_empty());
+    }
+
+    #[test]
+    fn dred_light_falls_back_in_release_builds_for_full_and_one() {
+        use std::ffi::OsStr;
+        let check = |v: Option<&str>, diag: bool| super::dred_light_value(v.map(OsStr::new), diag);
+
+        // `light` enables light DRED in both release and diagnostics builds.
+        assert!(check(Some("light"), false));
+        assert!(check(Some("light"), true));
+
+        // Release builds fall back `full`/`1` to light DRED instead of disabling DRED.
+        assert!(check(Some("full"), false));
+        assert!(check(Some("1"), false));
+
+        // Diagnostics builds keep `full`/`1` on `dred_on()` instead of `dred_light()`.
+        assert!(!check(Some("full"), true));
+        assert!(!check(Some("1"), true));
+
+        // Off / unset / faults never enable `dred_light()`.
+        for v in [None, Some(""), Some("0"), Some("off"), Some("faults")] {
+            assert!(!check(v, false), "release {v:?}");
+            assert!(!check(v, true), "diag {v:?}");
+        }
     }
 }
 

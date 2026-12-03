@@ -46,13 +46,22 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
 }
 
+enum Outcome {
+    Pending {
+        then: Vec<Box<dyn FnOnce() + Send>>,
+        on_empty: Vec<Box<dyn FnOnce() + Send>>,
+    },
+    Done,
+    Aborted,
+}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// Completion state and callbacks (`Pending`, `Done`, or `Aborted`).
+    outcome: Mutex<Outcome>,
 }
 
 impl Job {
@@ -61,17 +70,51 @@ impl Job {
         &self.copy.texture
     }
 
-    /// Calls `f` when the copy has run: now if it has.
+    /// Exact fingerprint of the detiled title slice (`0`: none) and whether
+    /// that slice was all zeros.
+    pub(crate) fn detiled_fingerprint(&self) -> (u64, bool) {
+        self.staging.detiled_fingerprint()
+    }
+
+    /// Calls `f` when the copy has run and passed its fence: immediately if it
+    /// already has, never if the job aborted.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *outcome {
+            Outcome::Pending { then, .. } => then.push(Box::new(f)),
+            Outcome::Done => {
+                drop(outcome);
                 f();
             }
+            Outcome::Aborted => {}
         }
     }
+
+    /// Calls `f` if the upload is aborted (unpopulated or failed copy):
+    /// immediately if it already aborted, never if it succeeded.
+    pub(crate) fn on_empty(&self, f: impl FnOnce() + Send + 'static) {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *outcome {
+            Outcome::Pending { on_empty, .. } => on_empty.push(Box::new(f)),
+            Outcome::Aborted => {
+                drop(outcome);
+                f();
+            }
+            Outcome::Done => {}
+        }
+    }
+}
+
+/// Verifies that a copy-queue fence reached `expected` and did not observe
+/// device removal (`u64::MAX`).
+pub(crate) fn verify_copy_fence(expected: u64, completed: u64) -> Result<(), &'static str> {
+    if completed == u64::MAX {
+        return Err("device removed while waiting for async texture copy fence");
+    }
+    if completed < expected {
+        return Err("async texture copy fence did not reach target value");
+    }
+    Ok(())
 }
 
 /// What a texture asked for here gets.
@@ -144,7 +187,12 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        outcome: Mutex::new(Outcome::Pending { then: Vec::new(), on_empty: Vec::new() }),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -263,7 +311,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -280,18 +328,32 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            for job in &jobs {
+                job.staging.refresh();
             }
-            finish(jobs);
+            let (ready, empty): (Vec<Arc<Job>>, Vec<Arc<Job>>) = if super::guard_zero_flips() {
+                jobs.into_iter().partition(|job| job.staging.is_populated())
+            } else {
+                (jobs, Vec::new())
+            };
+            if !empty.is_empty() {
+                abort_batch(empty);
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            value += 1;
+            match self.copy(&ready, value) {
+                Ok(()) => finish(ready),
+                Err(e) => {
+                    tracing::warn!(error = %e, count = ready.len(), "uploads ahead did not run; aborting batch without flipping");
+                    abort_batch(ready);
+                }
+            }
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<()> {
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -301,10 +363,40 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        if let Err(first_err) = self.record_batch(jobs) {
+            let device_ok = crate::host::host()
+                .is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+            if !device_ok {
+                crate::host::log_removal_context();
+                return Err(first_err);
+            }
+            let Some(host) = crate::host::host() else {
+                return Err(first_err);
+            };
+            tracing::warn!(error = %first_err, "uploads ahead command list reset failed; recreating worker and retrying once");
+            *self = Worker::new(&host.device, self.queue.clone())?;
+            self.record_batch(jobs)?;
+        }
+        // SAFETY: `self.list` was just closed after recording `jobs`, which
+        // remain alive until after `SetEventOnCompletion` returns.
+        unsafe {
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let completed = self.fence.GetCompletedValue();
+            if let Err(reason) = verify_copy_fence(value, completed) {
+                tracing::error!(expected = value, completed, reason, "async texture copy fence check failed");
+                if completed == u64::MAX {
+                    crate::host::log_removal_context();
+                }
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
         }
         Ok(())
     }
@@ -320,7 +412,7 @@ impl Job {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s.first - s.level0 + i as u32 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s.subresource_index(i) },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
@@ -336,12 +428,40 @@ impl Job {
     }
 }
 
+/// Aborts jobs whose refresh produced no real texels or whose copy failed:
+/// never marks the texture uploaded or flips its descriptor slots, releases
+/// `PENDING` back to `NONE`, and re-queues waiting slots to retry.
+fn abort_batch(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        crate::descriptor::host::read_short(job.staging.memory as u64);
+    }
+    for job in &jobs {
+        let empty = {
+            let mut outcome = job.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *outcome, Outcome::Aborted) {
+                Outcome::Pending { on_empty, .. } => on_empty,
+                _ => Vec::new(),
+            }
+        };
+        for f in empty {
+            f();
+        }
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
+    }
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        job.staging.note_held(&job.copy);
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -361,8 +481,14 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
+        let then = {
+            let mut outcome = job.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *outcome, Outcome::Done) {
+                Outcome::Pending { then, .. } => then,
+                _ => Vec::new(),
+            }
+        };
+        for f in then {
             f();
         }
     }
@@ -526,5 +652,59 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    #[test]
+    fn verify_copy_fence_checks_target_and_device_removal() {
+        assert!(verify_copy_fence(1, 0).is_err());
+        assert!(verify_copy_fence(5, 4).is_err());
+        assert!(verify_copy_fence(5, 5).is_ok());
+        assert!(verify_copy_fence(5, 9).is_ok());
+        assert!(verify_copy_fence(1, u64::MAX).is_err());
+        assert!(verify_copy_fence(u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn unmapped_zero_ahead_job_aborts_without_flipping() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree, MEM_RELEASE};
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 256x256 BC7, nine levels: reserved (uncommitted) memory reads all zeros.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: reserved-only address range of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE, PAGE_NOACCESS) }.cast::<u8>();
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh_unreused(&copy.texture) {
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, 0) else {
+            unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
+            panic!("not taken");
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx_done = tx.clone();
+        job.then(move || {
+            let _ = tx_done.send("then");
+        });
+        job.on_empty(move || {
+            let _ = tx.send("empty");
+        });
+        send(&job);
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok("empty"), "unpopulated ahead job must abort without flipping");
+        assert!(!there(texture), "aborted texture must not report DONE");
+        assert_eq!(copy.ahead.load(Relaxed), NONE, "aborted texture must reset to NONE");
+        // Late `then` callback after abort must not run.
+        let late_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = late_fired.clone();
+        job.then(move || flag.store(true, Relaxed));
+        assert!(!late_fired.load(Relaxed), "late then after abort must be ignored");
+        unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
     }
 }
