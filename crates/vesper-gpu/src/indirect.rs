@@ -810,6 +810,7 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    list.time_tag("indirect_clamp");
     if enhanced_clamp_list(list).is_some() {
         let dst_used = !list.first_use(dst.as_raw() as usize);
         return record_clamp_enhanced(list, c, dst, dst_used, budget, src, src_uav, count, count_uav, spec, ahead);

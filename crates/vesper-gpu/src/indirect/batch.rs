@@ -323,6 +323,7 @@ pub(super) fn record_with_sources(
     source_resources: &[&ID3D12Resource],
     jobs: u64,
 ) {
+    list.time_tag("indirect_clamp");
     if super::enhanced_clamp_list(list).is_some() {
         let budget_res = list.budget_resource();
         let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 1] =

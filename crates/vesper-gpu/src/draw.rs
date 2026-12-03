@@ -2705,6 +2705,7 @@ impl State {
             self.host_pipeline_bakes = has_bake;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, pso, &p.root);
+            list.time_pipeline(&p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4156,6 +4157,7 @@ impl State {
                     targets.push((kind, image, [d.Width as u32, d.Height]));
                 }
                 if !targets.is_empty() {
+                    list.time_tag("hdr_scrub");
                     let pre = D3D12_GLOBAL_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,

@@ -24,6 +24,7 @@ mod heat;
 pub(crate) mod refresh_order;
 mod refresh_ranges;
 use refresh_ranges::RefreshRanges;
+pub(crate) mod gpu_timings;
 pub(crate) mod reaper;
 pub(crate) mod telemetry;
 
@@ -70,6 +71,8 @@ pub(crate) struct Host {
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Cached Direct queue timestamp frequency (`ID3D12CommandQueue::GetTimestampFrequency`).
+    timestamp_freq: OnceLock<u64>,
     /// Active AMD D3D12 shader-intrinsics extension keeping hardware BVH
     /// ray-node intersection enabled for the lifetime of `device`
     /// (`VESPER_HW_BVH=1`).
@@ -1432,12 +1435,21 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            timestamp_freq: OnceLock::new(),
             _amd_ext: amd_ext,
         })
     }
 }
 
 impl Host {
+    /// Cached Direct queue timestamp frequency in ticks/second (0 if unavailable).
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        *self.timestamp_freq.get_or_init(|| {
+            // SAFETY: plain query on our live Direct command queue.
+            unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+        })
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1865,10 +1877,19 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// With `VESPER_GPU_TIMINGS=1`: release-safe coalesced GPU timestamp
+    /// spans for this list (never allocated when off).
+    timings: OnceLock<Option<gpu_timings::ListTimer>>,
     /// With `VESPER_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.harvest_timings();
+    }
 }
 
 // SAFETY: D3D12 command lists, allocators, resources, and query heaps are free-threaded;
@@ -5161,6 +5182,7 @@ impl Host {
                 pristine: std::sync::atomic::AtomicBool::new(false),
                 open: std::sync::atomic::AtomicBool::new(true),
                 _alive: Counted::new(),
+                timings: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7266,6 +7288,11 @@ impl Host {
                 drop(card_order.take());
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if gpu_timings::on() {
+                for l in runs {
+                    l.mark_submitted();
+                }
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -7340,6 +7367,11 @@ impl Host {
                 let signalled = self.queue.Signal(&self.fence, *submitted);
                 if signalled.is_ok() {
                     self.card_sent_main(*submitted);
+                }
+                if gpu_timings::on() {
+                    for l in runs {
+                        l.mark_submitted();
+                    }
                 }
                 let waited = signalled
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
@@ -7950,6 +7982,7 @@ impl HostList {
             return;
         }
         let _closing = crate::timeline::span("closing a host list");
+        self.time_tag("list_epilogue");
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -7960,6 +7993,7 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         self.deferred().compact_refreshes();
+        self.finish_timings();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8007,6 +8041,7 @@ impl HostList {
             self._alive.used();
             return;
         }
+        self.harvest_timings();
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -8677,6 +8712,51 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    fn list_timer(&self) -> Option<&gpu_timings::ListTimer> {
+        if !gpu_timings::on() {
+            return None;
+        }
+        self.timings
+            .get_or_init(|| gpu_timings::ListTimer::new(&host()?.device))
+            .as_ref()
+    }
+
+    /// Marks the active pipeline for release GPU timestamp profiling (`VESPER_GPU_TIMINGS=1`).
+    #[inline]
+    pub(crate) fn time_pipeline(&self, name: &str) {
+        if let Some(timer) = self.list_timer() {
+            timer.mark(&self.list, name);
+        }
+    }
+
+    /// Marks a non-pipeline GPU phase tag (`hdr_scrub`, `indirect_clamp`, `list_epilogue`).
+    #[inline]
+    pub(crate) fn time_tag(&self, tag: &str) {
+        if let Some(timer) = self.list_timer() {
+            timer.mark(&self.list, tag);
+        }
+    }
+
+    fn finish_timings(&self) {
+        if let Some(Some(timer)) = self.timings.get() {
+            timer.finish(&self.list);
+        }
+    }
+
+    fn mark_submitted(&self) {
+        if let Some(Some(timer)) = self.timings.get() {
+            timer.mark_submitted();
+        }
+    }
+
+    fn harvest_timings(&self) {
+        if let Some(Some(timer)) = self.timings.get()
+            && let Some(h) = host()
+        {
+            timer.harvest(h.timestamp_frequency());
+        }
     }
 
     #[inline]
@@ -11271,6 +11351,7 @@ impl Meter {
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
+            gpu_timings::line(frames);
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
