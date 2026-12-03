@@ -1020,17 +1020,91 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// range). Tightened to 1 MiB so adjacent pools do not get merged across
+/// multi-MiB unmapped/unwatched gaps.
+const AHEAD_GAP: usize = (1 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
-/// Whether [`ask_ahead_held`] bounds merged watch runs to a single
-/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION=1` enables; default
-/// off so `GetWriteWatch` scans do not walk fragmented multi-GiB reservations
-/// via `VirtualQuery` under `Asking::hold_all`).
+/// Whether [`ask_ahead_held`] falls back to `VirtualQuery` reservation bounds
+/// for ranges outside registered `MEM_WRITE_WATCH` reservations
+/// (`VESPER_WATCH_RESERVATION=1` enables; default off so `GetWriteWatch` scans
+/// never walk fragmented multi-GiB reservations via `VirtualQuery` under
+/// `Asking::hold_all`).
 fn watch_reservation() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_WATCH_RESERVATION").is_some_and(|v| v == "1"))
+}
+
+/// Exact `[base, end)` byte bounds of title `MEM_WRITE_WATCH` reservations
+/// registered directly by `XMemVirtualAlloc` via [`title_memory_watched`].
+/// Kept sorted and non-overlapping so [`ask_ahead_collect`] can bound merged
+/// `GetWriteWatch` runs to a single reservation with zero `VirtualQuery`
+/// syscalls.
+static WATCH_RESERVATIONS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Fast-path flag so callers skip the `WATCH_RESERVATIONS` lock when empty.
+static WATCH_RES_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records a newly created `MEM_WRITE_WATCH` reservation `[at, at + len)` so
+/// [`ask_ahead_collect`] knows exact reservation boundaries without calling
+/// `VirtualQuery`.
+pub fn title_memory_watched(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut list = WATCH_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&(b, e)| !(b < end && e > at));
+    let idx = list.partition_point(|&(b, _)| b < at);
+    list.insert(idx, (at, end));
+    WATCH_RES_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Removes any registered `MEM_WRITE_WATCH` reservation overlapping
+/// `[at, at + len)` (or containing `at` when `len == 0`).
+fn forget_watch_reservations(at: usize, len: usize) {
+    if !WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let end = if len == 0 {
+        at.saturating_add(1)
+    } else {
+        at.saturating_add(len)
+    };
+    let hit = {
+        let list = WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            WATCH_RES_NONEMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let idx = list.partition_point(|&(b, _)| b < end);
+        idx > 0 && list[idx - 1].1 > at
+    };
+    if !hit {
+        return;
+    }
+    let mut list = WATCH_RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&(b, e)| !(b < end && e > at));
+    if list.is_empty() {
+        WATCH_RES_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Page bounds `(first_page, last_page)` of the registered `MEM_WRITE_WATCH`
+/// reservation containing `at`, if any.
+fn registered_watch_reservation(at: usize) -> Option<(usize, usize)> {
+    if !WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let list = WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    let idx = list.partition_point(|&(b, _)| b <= at);
+    if idx > 0 {
+        let (base, end) = list[idx - 1];
+        if at < end {
+            return Some((base / PAGE, end / PAGE));
+        }
+    }
+    None
 }
 
 /// Cached `VirtualAlloc` reservation bounds (`base_addr -> end_addr`) used
@@ -1176,20 +1250,25 @@ fn ask_ahead_collect(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(us
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let run_max = if spread() { (32 << 20) / PAGE } else { AHEAD_MAX };
     let res_aware = watch_reservation();
+    let has_watched = WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire);
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
-        // Opt-in (`VESPER_WATCH_RESERVATION=1`): bound merged runs to a single
-        // `VirtualAlloc` reservation. Default off so fragmented guarded pools
-        // never walk thousands of `VirtualQuery` regions under `Asking::hold_all`.
-        let res = if res_aware { reservation(first * PAGE) } else { None };
+        // Prefer exact zero-syscall bounds registered by `XMemVirtualAlloc`
+        // (`MEM_WRITE_WATCH`), falling back to `VirtualQuery` only when
+        // `VESPER_WATCH_RESERVATION=1`.
+        let res = registered_watch_reservation(first * PAGE)
+            .or_else(|| if res_aware { reservation(first * PAGE) } else { None });
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= run_max
-            && res.is_none_or(|(rb, re)| last <= re && pieces[k].0 >= rb && pieces[k].1 <= re)
+            && match res {
+                Some((rb, re)) => last <= re && pieces[k].0 >= rb && pieces[k].1 <= re,
+                None => !has_watched || registered_watch_reservation(pieces[k].0 * PAGE).is_none(),
+            }
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -2911,7 +2990,7 @@ fn rest() -> std::time::Duration {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
-            std::env::var("VESPER_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
+            std::env::var("VESPER_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(12000)
         });
         std::time::Duration::from_micros(us)
     }
@@ -2985,7 +3064,7 @@ fn hot_rest() -> std::time::Duration {
     }
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
-        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
+        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500).min(1000)
     });
     if ms == 0 {
         return std::time::Duration::ZERO;
@@ -4127,6 +4206,7 @@ pub(crate) fn views_mapped(at: usize, section: usize, offset: u64, len: usize) {
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
     invalidate_reservations(at, len);
+    forget_watch_reservations(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -4363,6 +4443,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     invalidate_reservations(at, len);
+    forget_watch_reservations(at, len);
     crate::texback::remapped(at, len);
     // A placed texture there arrives, goes or changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
@@ -4465,6 +4546,7 @@ pub(crate) fn range_overlaps_sorted(ranges: &[(u64, u64)], start: u64, end: u64)
 pub fn title_memory_unmapping(at: usize, len: usize) {
     note_unmapped(at, len);
     invalidate_reservations(at, len);
+    forget_watch_reservations(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4495,6 +4577,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         note_unmapped(at, len);
     }
     invalidate_reservations(at, len);
+    forget_watch_reservations(at, len);
     if len != 0 {
         crate::inplace::views_gone(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -7352,5 +7435,36 @@ mod reservation_tests {
         assert!(!range_overlaps_sorted(&ranges, 0x2800, 0x3000));
         assert!(range_overlaps_sorted(&ranges, 0x2900, 0x3100));
         assert!(!range_overlaps_sorted(&ranges, 0x4000, 0x5000));
+    }
+
+    #[test]
+    fn watch_reservations_register_bound_and_forget() {
+        let base_a = 0x6_1000_0000usize;
+        let len_a = 2 << 20;
+        let base_b = base_a + len_a; // immediately adjacent, well within AHEAD_GAP
+        let len_b = 2 << 20;
+        let outside = base_b + len_b + PAGE;
+
+        title_memory_watched(base_a, len_a);
+        title_memory_watched(base_b, len_b);
+
+        assert_eq!(registered_watch_reservation(base_a), Some((base_a / PAGE, (base_a + len_a) / PAGE)));
+        assert_eq!(registered_watch_reservation(base_a + len_a - 1), Some((base_a / PAGE, (base_a + len_a) / PAGE)));
+        assert_eq!(registered_watch_reservation(base_b), Some((base_b / PAGE, (base_b + len_b) / PAGE)));
+        assert_eq!(registered_watch_reservation(outside), None);
+
+        // Verify adjacent reservations do not merge into the same run bound.
+        let (rb_a, re_a) = registered_watch_reservation(base_a).unwrap();
+        let piece_b = (base_b / PAGE, (base_b + PAGE) / PAGE);
+        assert!(!(piece_b.0 >= rb_a && piece_b.1 <= re_a));
+
+        // Explicit range forget removes A without disturbing B.
+        forget_watch_reservations(base_a, len_a);
+        assert_eq!(registered_watch_reservation(base_a), None);
+        assert_eq!(registered_watch_reservation(base_b), Some((base_b / PAGE, (base_b + len_b) / PAGE)));
+
+        // Zero-length forget removes B by containing address.
+        forget_watch_reservations(base_b + PAGE, 0);
+        assert_eq!(registered_watch_reservation(base_b), None);
     }
 }
