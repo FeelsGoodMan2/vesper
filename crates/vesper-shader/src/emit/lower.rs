@@ -390,6 +390,8 @@ struct Lower<'a> {
     mem_cache_block: usize,
     /// Whether this program performs any guest-memory store or atomic.
     has_memory_writes: bool,
+    /// Whether this program executes any `image_bvh*_intersect_ray` instruction.
+    has_bvh: bool,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -1792,6 +1794,7 @@ impl<'a> Lower<'a> {
                     && matches!(i.fields, Fields::Buffer { .. })
                     && (n.contains("store") || n.contains("atomic")))
         });
+        let has_bvh = insts().any(|i| i.name().starts_with("image_bvh"));
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2055,6 +2058,7 @@ impl<'a> Lower<'a> {
             offset_chunk_cache: HashMap::new(),
             mem_cache_block: usize::MAX,
             has_memory_writes,
+            has_bvh,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2291,7 +2295,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            match self.root_memory(&src, off, guard, false, false) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -2300,7 +2304,7 @@ impl<'a> Lower<'a> {
             }
         };
         let c = self.cur;
-        if sub.is_none() && n > 1 && Self::wide_loads() && let Some(h) = h {
+        if sub.is_none() && n > 1 && self.wide_loads() && let Some(h) = h {
             for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -3917,7 +3921,14 @@ impl<'a> Lower<'a> {
     /// another block.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(
+        &mut self,
+        src: &Source,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+        uniform: bool,
+    ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3940,7 +3951,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store, false);
+        let (h, byte) = self.memory(sum, hi, guard, store, uniform);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -7089,9 +7100,10 @@ impl<'a> Lower<'a> {
 
     /// Whether the dwords of one console load are read by one call for up
     /// to four of them (`bitcode::opt::WIDE` of `VESPER_SHADER_OPT`), not
-    /// by a call each.
-    fn wide_loads() -> bool {
-        super::shader_opt() & super::bitcode::opt::WIDE != 0
+    /// by a call each. Skipped for BVH raytracing shaders (`has_bvh`), where
+    /// 4-wide raw loads force 4-aligned VGPR tuples and hurt occupancy.
+    fn wide_loads(&self) -> bool {
+        !self.has_bvh && (super::shader_opt() & super::bitcode::opt::WIDE != 0)
     }
 
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
@@ -7237,7 +7249,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = self.wide_loads();
             if wide {
                 let dwords = self.raw_dwords(h, addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
@@ -7300,7 +7312,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, false, true) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -7308,7 +7320,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if self.wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -9236,13 +9248,13 @@ impl<'a> Lower<'a> {
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, a, den)
+                                self.s.m.bin_flags(c, Bin::SDiv, a, den, super::bitcode::FMF_ARCP)
                             } else if let Some(&den) = self.rcp_sources.get(&a) {
                                 #[cfg(test)]
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, bb, den)
+                                self.s.m.bin_flags(c, Bin::SDiv, bb, den, super::bitcode::FMF_ARCP)
                             } else {
                                 self.s.m.bin(c, Bin::Mul, a, bb)
                             }
@@ -9483,7 +9495,11 @@ impl<'a> Lower<'a> {
                         .is_some_and(|val| self.div_scale_vals.contains(&val)),
                     _ => false,
                 };
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if super::fast_rcp_on() && !from_div_scale {
+                    self.s.m.bin_flags(c, Bin::SDiv, one, a, super::bitcode::FMF_ARCP)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 if super::fast_rcp_on() && !from_div_scale && !v.clamp && v.omod == 0 {
                     self.rcp_sources.insert(r, a);
                 }
@@ -10515,7 +10531,11 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    if super::fast_rcp_on() {
+                        self.s.m.bin_flags(c, Bin::SDiv, one, a, super::bitcode::FMF_ARCP)
+                    } else {
+                        self.s.m.bin(c, Bin::SDiv, one, a)
+                    }
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -12867,7 +12887,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            if raw.is_some() && count > 1 && Self::wide_loads() {
+            if raw.is_some() && count > 1 && self.wide_loads() {
                 for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
@@ -12893,7 +12913,9 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte)) =
+                self.root_memory(src, off, guard, store || atomic.is_some(), false)
+            {
                 off = byte;
             }
         }

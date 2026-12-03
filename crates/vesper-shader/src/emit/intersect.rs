@@ -472,10 +472,10 @@ impl<'a> Lower<'a> {
         let btrue = self.s.m.bool(true);
         let not_contig = self.s.m.bin(cc, Bin::Xor, next_contig, btrue);
         let need_box32_fit = self.s.m.bin(cc, Bin::And, is_box32, not_contig);
-        let max_box32 = self.s.m.i32(0xFF80);
-        let max_node64 = self.s.m.i32(0xFFC0);
-        let max_within = self.s.m.select(cc, need_box32_fit, max_box32, max_node64);
-        let fits_in_page = self.s.m.cmp(cc, pred::IULE, within, max_within);
+        let last_slot = self.s.m.i32(0xFFC0);
+        let at_end = self.s.m.cmp(cc, pred::EQ, within, last_slot);
+        let straddles = self.s.m.bin(cc, Bin::And, need_box32_fit, at_end);
+        let fits_in_page = self.s.m.bin(cc, Bin::Xor, straddles, btrue);
         let ok0 = self.s.m.bin(cc, Bin::And, mapped, in_dir);
         let use_hw = self.s.m.bin(cc, Bin::And, ok0, fits_in_page);
         self.s

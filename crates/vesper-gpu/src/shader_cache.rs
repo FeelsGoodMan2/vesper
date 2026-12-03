@@ -134,6 +134,7 @@ fn build() -> [u8; 32] {
             "VESPER_NARROW_BARRIER",
             "VESPER_LDS_INIT_HOIST",
             "VESPER_FAST_RCP",
+            "VESPER_LOOP_LIMIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

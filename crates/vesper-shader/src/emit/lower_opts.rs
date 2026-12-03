@@ -3238,11 +3238,13 @@ mod tests {
             0x8002_0402, // buffer_store_dwordx4 v[4:7], v2, s[8:11], 0 offen
             S_ENDPGM,
         ];
-        let prev_opt = super::super::super::TEST_SHADER_OPT.replace(Some(super::super::super::bitcode::opt::DEFAULT));
+        let prev_opt = super::super::super::TEST_SHADER_OPT.replace(Some(
+            super::super::super::bitcode::opt::DEFAULT & !super::super::super::bitcode::opt::WIDE,
+        ));
         let l_narrow = lower_cs(&flat_code, flat_layout.clone(), flat_used.clone(), false, [32, 1, 1], 8 << 1)
             .expect("flat narrow lowers");
         super::super::super::TEST_SHADER_OPT.set(Some(
-            super::super::super::bitcode::opt::DEFAULT | super::super::super::bitcode::opt::WIDE,
+            super::super::super::bitcode::opt::DEFAULT,
         ));
         let l_wide = lower_cs(&flat_code, flat_layout, flat_used, false, [32, 1, 1], 8 << 1)
             .expect("flat wide lowers");
@@ -3259,6 +3261,76 @@ mod tests {
 
         TEST_MEMORY_SRV.set(prev_srv);
         TEST_RDNA.set(prev_rdna);
+    }
+
+    #[test]
+    fn bvh_shaders_skip_wide_loads_under_default_3071() {
+        let layout = vec![
+            crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            crate::native::RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            },
+        ];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            },
+        ];
+        let bvh_code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+            0xDC38_8000,
+            0x0406_0002, // global_load_dwordx4 v[4:7], v2, s[6:7]
+            0xBE98_03FF, 0x0000_0100, // s_mov_b32 s24, 0x100
+            0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF, 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+            0xE078_1000,
+            0x8002_0D02, // buffer_store_dwordx4 v[13:16], v2, s[8:11], 0 offen
+            S_ENDPGM,
+        ];
+        let prev_opt = super::super::super::TEST_SHADER_OPT.replace(Some(
+            super::super::super::bitcode::opt::DEFAULT,
+        ));
+        let lowered = lower_cs(&bvh_code, layout, used, false, [32, 1, 1], 8 << 1)
+            .expect("BVH shader with global_load_dwordx4 lowers");
+        super::super::super::TEST_SHADER_OPT.set(prev_opt);
+        assert_eq!(
+            lowered.raw_dwords_calls, 0,
+            "BVH shaders must skip WIDE raw_dwords even under DEFAULT=3071"
+        );
     }
 
     #[test]

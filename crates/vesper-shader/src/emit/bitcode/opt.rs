@@ -95,9 +95,9 @@ pub const MODULE: u32 =
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// Every known bit accepted by `VESPER_SHADER_OPT` (all passes plus [`FAST`]).
 pub const KNOWN: u32 = ALL | FAST;
-/// The passes that run when nothing says which: `3007` (`191 | EXT_FOLD | MEM_FWD | BARRIERS`),
-/// leaving [`LICM`] and [`SPEC_LICM`] and [`WIDE`] off by default.
-pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FAST | EXT_FOLD | MEM_FWD | BARRIERS;
+/// The passes that run when nothing says which: `3071` (`191 | WIDE | EXT_FOLD | MEM_FWD | BARRIERS`),
+/// leaving [`LICM`] and [`SPEC_LICM`] off by default.
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | WIDE | FAST | EXT_FOLD | MEM_FWD | BARRIERS;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -124,7 +124,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -1925,7 +1925,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
@@ -4446,9 +4446,9 @@ mod tests {
     }
 
     #[test]
-    fn default_3007_enables_safe_passes_and_leaves_licm_off() {
-        assert_eq!(DEFAULT, 3007);
-        assert_eq!(DEFAULT, 63 | FAST | EXT_FOLD | MEM_FWD | BARRIERS);
+    fn default_3071_enables_safe_passes_and_leaves_licm_off() {
+        assert_eq!(DEFAULT, 3071);
+        assert_eq!(DEFAULT, 63 | WIDE | FAST | EXT_FOLD | MEM_FWD | BARRIERS);
         let opt_all = ALL & !WIDE;
 
         let build = || {
@@ -4995,6 +4995,44 @@ mod tests {
                 .iter()
                 .any(|&id| matches!(k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.unary.i32")),
             "constant Bfrev call must be eliminated"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn cse_distinguishes_fast_math_flags_on_float_binops() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let a_i = k.m.call(k.b, k.reads, vec![k0]);
+        let b_i = k.m.call(k.b, k.reads, vec![k1]);
+        let a = k.m.cast(k.b, Cast::Bitcast, a_i, f32t);
+        let b = k.m.cast(k.b, Cast::Bitcast, b_i, f32t);
+
+        let strict_div = k.m.bin(k.b, Bin::SDiv, a, b);
+        let arcp_div_1 = k.m.bin_flags(k.b, Bin::SDiv, a, b, super::super::FMF_ARCP);
+        let arcp_div_2 = k.m.bin_flags(k.b, Bin::SDiv, a, b, super::super::FMF_ARCP);
+
+        let r0 = k.m.cast(k.b, Cast::Bitcast, strict_div, i32t);
+        let r1 = k.m.cast(k.b, Cast::Bitcast, arcp_div_1, i32t);
+        let r2 = k.m.cast(k.b, Cast::Bitcast, arcp_div_2, i32t);
+        k.m.call(k.b, k.writes, vec![r0, r1]);
+        k.m.call(k.b, k.writes, vec![r2, r1]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(REUSE | DEAD);
+        let fdivs: Vec<u8> = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter_map(|&id| {
+                let inst = &k.m.insts[id as usize];
+                matches!(inst.op, Op::Bin(Bin::SDiv, _, _)).then_some(inst.flags)
+            })
+            .collect();
+        assert_eq!(
+            fdivs,
+            vec![0, super::super::FMF_ARCP],
+            "strict fdiv and arcp fdiv must not merge, while duplicate arcp fdivs must CSE"
         );
         k.m.write();
     }

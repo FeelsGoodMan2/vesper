@@ -3203,3 +3203,51 @@ fn legacy_fmad_rdna_skips_ftz_and_keeps_dynamic_zero_times_inf() {
         );
     });
 }
+
+#[test]
+fn v_rcp_f32_with_arcp_validates_and_runs_accurately() {
+    // v_rcp_f32 v0, v1 (VOP1 opcode 0x02a)
+    let rcp_body = [vop1(0x02a, 0, vgpr(1))];
+    let rcp_shader = build_valu_cs(&rcp_body);
+    let rcp_cases = [
+        [1.0f32.to_bits(), 0, 0, 0],
+        [2.0f32.to_bits(), 0, 0, 0],
+        [(-4.0f32).to_bits(), 0, 0, 0],
+        [0.25f32.to_bits(), 0, 0, 0],
+        [3.0f32.to_bits(), 0, 0, 0],
+        [10.0f32.to_bits(), 0, 0, 0],
+    ];
+    let rcp_want = [1.0f32, 0.5, -0.25, 4.0, 1.0 / 3.0, 0.1];
+    run_cases(&rcp_shader, &rcp_cases, |backend, i, _, got| {
+        let g = f32::from_bits(got);
+        let w = rcp_want[i];
+        let tol = w.abs() * 1e-6 + 1e-7;
+        assert!(
+            (g - w).abs() <= tol,
+            "{backend}: v_rcp_f32 case {i}: got {g} ({got:#010x}), want {w} (tol {tol})"
+        );
+    });
+
+    // v_rcp_f32 v4, v2 ; v_mul_f32 v0, v1, v4 -> collapsed arcp fdiv v1 / v2
+    let mul_rcp_body = [
+        vop1(0x02a, 4, vgpr(2)),
+        0x1000_0901, // v_mul_f32 v0, v1, v4 (VOP2 0x08, vdst=0, vsrc1=4, src0=v1)
+    ];
+    let mul_rcp_shader = build_valu_cs(&mul_rcp_body);
+    let div_cases = [
+        [6.0f32.to_bits(), 2.0f32.to_bits(), 0, 0],
+        [(-9.0f32).to_bits(), 3.0f32.to_bits(), 0, 0],
+        [1.0f32.to_bits(), 7.0f32.to_bits(), 0, 0],
+        [12.5f32.to_bits(), 0.5f32.to_bits(), 0, 0],
+    ];
+    let div_want = [3.0f32, -3.0, 1.0 / 7.0, 25.0];
+    run_cases(&mul_rcp_shader, &div_cases, |backend, i, _, got| {
+        let g = f32::from_bits(got);
+        let w = div_want[i];
+        let tol = w.abs() * 1e-6 + 1e-7;
+        assert!(
+            (g - w).abs() <= tol,
+            "{backend}: v_mul_f32+v_rcp_f32 case {i}: got {g} ({got:#010x}), want {w} (tol {tol})"
+        );
+    });
+}
