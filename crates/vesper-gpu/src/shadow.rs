@@ -412,6 +412,11 @@ pub(crate) struct Shadow {
     /// Fast-path mirror of `!pending.is_empty()` so read-only queries skip the
     /// `pending` mutex on the 95%+ of buffers with no in-flight GPU writes.
     has_pending: std::sync::atomic::AtomicBool,
+    /// Bounding envelope `[pending_lo, pending_hi)` of all ranges currently in
+    /// `pending` (`usize::MAX..0` when empty), updated under `self.pending.lock()`
+    /// so non-overlapping ranges on large buffers keep using `CleanCache` O(1).
+    pending_lo: std::sync::atomic::AtomicUsize,
+    pending_hi: std::sync::atomic::AtomicUsize,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -1268,21 +1273,28 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     });
 }
 
+/// Copies one disjoint slice into write-combining `D3D12_HEAP_TYPE_UPLOAD`
+/// memory (`direct` selects SEH-safe [`crate::host::copy_mapped_wc`] from title
+/// memory vs [`copy_streaming_if`] from committed `Plain` host memory).
+#[inline]
+pub(crate) fn copy_mapped_slice(src: usize, dst: usize, len: usize, direct: bool) {
+    if direct {
+        crate::host::copy_mapped_wc(dst as *mut u8, src as *const u8, len);
+    } else {
+        // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
+        unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
+    }
+}
+
 /// Like [`copy_all`], where each tuple's `direct` flag selects SEH-safe
 /// [`crate::host::copy_mapped_wc`] (reading directly from title memory into WC
 /// upload memory with AVX2 streaming stores) vs [`copy_streaming_if`] (reading
 /// from committed `Plain` host memory).
+#[allow(dead_code)]
 pub(crate) fn copy_all_mapped(copies: Vec<(usize, usize, usize, bool)>) {
     const PARALLEL_THRESHOLD: usize = 32 << 10;
     const SLICE_MAX: usize = 64 << 10;
-    let copy_one = |src: usize, dst: usize, len: usize, direct: bool| {
-        if direct {
-            crate::host::copy_mapped_wc(dst as *mut u8, src as *const u8, len);
-        } else {
-            // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
-            unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
-        }
-    };
+    let copy_one = copy_mapped_slice;
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes <= PARALLEL_THRESHOLD {
         for (src, dst, len, direct) in copies {
@@ -4399,9 +4411,42 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// Updates lock-free `pending_lo`, `pending_hi`, and `has_pending` mirrors
+    /// from `pending` (caller holds `self.pending.lock()`).
+    #[inline]
+    fn sync_pending_bounds(&self, pending: &[(usize, usize)]) {
+        if pending.is_empty() {
+            self.has_pending.store(false, Ordering::Release);
+            self.pending_lo.store(usize::MAX, Ordering::Release);
+            self.pending_hi.store(0, Ordering::Release);
+        } else {
+            let mut lo = usize::MAX;
+            let mut hi = 0usize;
+            for &(a, e) in pending {
+                lo = lo.min(a);
+                hi = hi.max(e);
+            }
+            self.pending_lo.store(lo, Ordering::Release);
+            self.pending_hi.store(hi, Ordering::Release);
+            self.has_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Lock-free O(1) conservative check whether `[from, to)` may overlap any
+    /// in-flight GPU-written range in `pending`.
+    #[inline]
+    fn pending_overlaps_fast(&self, from: usize, to: usize) -> bool {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let lo = self.pending_lo.load(Ordering::Acquire);
+        let hi = self.pending_hi.load(Ordering::Acquire);
+        lo < to && hi > from
+    }
+
     /// Lock-free O(1) check: true iff `[address, address + len)` (clipped to
     /// this copy) is either in-place (zero-copy) or a clean guarded view with
-    /// no pending GPU writes and unchanged guard epoch(s).
+    /// no overlapping pending GPU writes and unchanged guard epoch(s).
     #[inline]
     pub(crate) fn is_clean_guarded(&self, address: u64, len: u64) -> bool {
         if self.place.is_some() {
@@ -4418,7 +4463,7 @@ impl Shadow {
         if !clean_cache_on()
             || !crate::watch::light()
             || self.watched.load(Ordering::Acquire) != GUARDED
-            || self.has_pending.load(Ordering::Acquire)
+            || self.pending_overlaps_fast(from, to)
         {
             return false;
         }
@@ -4488,6 +4533,8 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: Default::default(),
+            pending_lo: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            pending_hi: std::sync::atomic::AtomicUsize::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -4660,8 +4707,10 @@ impl Shadow {
         // lists).
         if let Some(card) = &self.card {
             pending.push(range);
-            self.clean.invalidate();
-            self.has_pending.store(true, Ordering::Release);
+            if self.clean.read().is_some_and(|(cf, ct, ..)| cf < range.1 && ct > range.0) {
+                self.clean.invalidate();
+            }
+            self.sync_pending_bounds(&pending);
             drop(pending);
             if gpu_only::on()
                 && !self.is_coherent_gpu_pool()
@@ -4690,8 +4739,10 @@ impl Shadow {
         {
             let parts = snapshot_parts(self.inside(address, len), &pending, |(a, e)| self.inside(a, e - a));
             pending.push(range);
-            self.clean.invalidate();
-            self.has_pending.store(true, Ordering::Release);
+            if self.clean.read().is_some_and(|(cf, ct, ..)| cf < range.1 && ct > range.0) {
+                self.clean.invalidate();
+            }
+            self.sync_pending_bounds(&pending);
             let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
             BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
             let total = self.len as usize;
@@ -5011,7 +5062,7 @@ impl Shadow {
             pending.retain(|r| !ranges.contains(r));
         }
         self.clean.invalidate();
-        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        self.sync_pending_bounds(&pending);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5447,11 +5498,11 @@ impl Shadow {
         if !matches!(watched, 1 | GUARDED) {
             return false;
         }
-        let has_pending = self.has_pending.load(Ordering::Acquire);
+        let pending_overlap = self.pending_overlaps_fast(from, to);
         // O(1) lock-free fast path for write-watched shadows when `ask_once` has
         // drained `GetWriteWatch` for `[from, to)` and no 4 MiB bucket overlapping
         // `[from, to)` has a write epoch newer than `clean_write_epoch`.
-        if watched == 1 && !has_pending && clean_cache_on() {
+        if watched == 1 && !pending_overlap && clean_cache_on() {
             let ask_gen = crate::watch::ask_once_gen();
             if ask_gen != 0
                 && let Some((clean_from, clean_to, _, _, clean_write_epoch)) = self.clean.read()
@@ -5475,7 +5526,7 @@ impl Shadow {
             }
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if has_pending
+        if pending_overlap
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
@@ -5505,7 +5556,7 @@ impl Shadow {
             // Snapshot pending and guard epoch BEFORE `watch::writes` so any
             // concurrent fault, `put_beside`, `landed_beside`, `gpu_writes`, or
             // remap during `writes` or `copy_stale` prevents caching stale state.
-            let had_pending = self.has_pending.load(Ordering::Acquire);
+            let had_pending = self.pending_overlaps_fast(from, to);
             let g_before = crate::watch::guard_epoch_of(from, to);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -5513,7 +5564,7 @@ impl Shadow {
                 let mode = if guarded { GUARDED } else { 1 };
                 self.watched.store(mode, Ordering::Release);
                 let copied = self.copy_stale(from, to, now, &written);
-                if clean_cache_on() && !had_pending && !self.has_pending.load(Ordering::Acquire) {
+                if clean_cache_on() && !had_pending && !self.pending_overlaps_fast(from, to) {
                     if mode == GUARDED {
                         if let Some((g0, g1)) = g_before
                             && crate::watch::is_published(from, to)
@@ -9387,5 +9438,29 @@ mod track2_tests {
         // SAFETY: exclusive test access to `plain_ref`.
         unsafe { plain_ref.decommit_all() };
         std::mem::forget(shadow);
+    }
+
+    #[test]
+    fn pending_bounds_allow_disjoint_clean_cache_checks() {
+        let mut backing = vec![0u8; 4096];
+        let shadow = Shadow::unbacked(0x4000_0000, backing.as_mut_ptr(), 4096, false);
+        assert!(!shadow.pending_overlaps_fast(0x4000_0000, 0x4000_1000));
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.push((0x4000_0400, 0x4000_0600));
+            shadow.sync_pending_bounds(&p);
+        }
+        // Disjoint ranges below and above pending envelope do not overlap.
+        assert!(!shadow.pending_overlaps_fast(0x4000_0000, 0x4000_0400));
+        assert!(!shadow.pending_overlaps_fast(0x4000_0600, 0x4000_1000));
+        // Overlapping ranges do overlap.
+        assert!(shadow.pending_overlaps_fast(0x4000_0300, 0x4000_0401));
+        assert!(shadow.pending_overlaps_fast(0x4000_05ff, 0x4000_0800));
+        {
+            let mut p = shadow.pending.lock().unwrap();
+            p.clear();
+            shadow.sync_pending_bounds(&p);
+        }
+        assert!(!shadow.pending_overlaps_fast(0x4000_0400, 0x4000_0600));
     }
 }

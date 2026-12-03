@@ -637,7 +637,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let one = |i: usize| {
+    const PARALLEL_THRESHOLD: usize = 32 << 10;
+    const SLICE_MAX: usize = 64 << 10;
+    let moves_bytes: usize = moves.iter().map(|m| m.2).sum();
+    STATS[0].fetch_add(moves_bytes as u64, Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+
+    let scatter_one = |i: usize| {
         let (from, ranges, to, direct) = work[i];
         // SAFETY: inside the copy's mapping (or title memory when `direct`,
         // read via SEH-safe `copy_mapped`) and inside this submission's
@@ -651,11 +658,41 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::shadow::wide_each(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all_mapped(moves);
+
+    if work.len() <= 1 && moves_bytes <= PARALLEL_THRESHOLD {
+        for i in 0..work.len() {
+            scatter_one(i);
+        }
+        for (src, dst, len, direct) in moves {
+            crate::shadow::copy_mapped_slice(src, dst, len, direct);
+        }
+    } else {
+        let has_large = moves.iter().any(|m| m.2 > SLICE_MAX);
+        let move_slices: Vec<(usize, usize, usize, bool)> = if has_large {
+            let mut out = Vec::with_capacity(moves.len() + moves_bytes / SLICE_MAX);
+            for (src, dst, len, direct) in moves {
+                let mut at = 0;
+                while at < len {
+                    let n = SLICE_MAX.min(len - at);
+                    out.push((src + at, dst + at, n, direct));
+                    at += n;
+                }
+            }
+            out
+        } else {
+            moves
+        };
+        let work_len = work.len();
+        let total = work_len + move_slices.len();
+        crate::shadow::wide_each(total, |i| {
+            if i < work_len {
+                scatter_one(i);
+            } else {
+                let (src, dst, len, direct) = move_slices[i - work_len];
+                crate::shadow::copy_mapped_slice(src, dst, len, direct);
+            }
+        });
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

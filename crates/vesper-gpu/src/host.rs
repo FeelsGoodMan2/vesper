@@ -1935,7 +1935,7 @@ unsafe impl Send for HostList {}
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
 /// Maximum idle state-prelude allocator+list pairs retained in [`PRELUDE_POOL`].
-const PRELUDE_POOL_MAX: usize = 64;
+const PRELUDE_POOL_MAX: usize = 384;
 
 /// Send wrapper around a D3D12 [`Prelude`] without custom Drop (stored in [`PRELUDE_POOL`]).
 struct SendPrelude(Prelude);
@@ -3119,6 +3119,13 @@ struct Deferred {
     /// `copies` on `vesper-submit` (clean-guard checks still run live on submit).
     front: ListFront,
     front_ready: bool,
+    /// Index of the first write/barrier step (`Copy`, `Placed`, `Run`, `GpuWrite`)
+    /// in compacted `copies` (or `copies.len()` if none); `Step::Refresh` steps
+    /// before this index were already covered by `Batch::refresh_front`.
+    first_write_idx: usize,
+    /// Pre-collected `Step::GpuWrite` entries from `copies` so `declared_writes`
+    /// skips scanning all of `copies` on `vesper-submit`.
+    gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Fast O(1) flag set whenever `Step::Placed` is pushed into `copies` so
     /// `forward_fill` and `placed_between` skip O(N) reverse scans on the >85%
     /// of lists that have no placed buffer copies.
@@ -3226,6 +3233,8 @@ impl Deferred {
         self.front.shadows.clear();
         self.front.textures.clear();
         self.front_ready = true;
+        self.first_write_idx = 0;
+        self.gpu_writes.clear();
         if self.copies.is_empty() {
             return;
         }
@@ -3234,6 +3243,7 @@ impl Deferred {
         let mut seg_idx: ByCopy<usize> = ByCopy::default();
         let mut seg_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)> = Vec::new();
         let mut ask_spans: ByCopy<RefreshRanges> = ByCopy::default();
+        let mut first_write_idx: Option<usize> = None;
         let flush_seg = |seg_idx: &mut ByCopy<usize>,
                          seg_refreshes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
                          out: &mut Vec<Step>| {
@@ -3270,6 +3280,12 @@ impl Deferred {
                 }
                 step @ (Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..)) => {
                     flush_seg(&mut seg_idx, &mut seg_refreshes, &mut out);
+                    if first_write_idx.is_none() {
+                        first_write_idx = Some(out.len());
+                    }
+                    if let Step::GpuWrite(ref shadow, address, len) = step {
+                        self.gpu_writes.push((shadow.clone(), address, len));
+                    }
                     out.push(step);
                 }
                 other => {
@@ -3278,6 +3294,7 @@ impl Deferred {
             }
         }
         flush_seg(&mut seg_idx, &mut seg_refreshes, &mut out);
+        self.first_write_idx = first_write_idx.unwrap_or(out.len());
         self.copies = out;
         self.front = list_front_unfiltered(&self.copies);
         if !ask_spans.is_empty() {
@@ -3300,6 +3317,8 @@ impl Deferred {
         self.front.shadows.clear();
         self.front.textures.clear();
         self.front_ready = false;
+        self.first_write_idx = 0;
+        self.gpu_writes.clear();
         self.has_placed = false;
         self.uploads.clear();
         self.pooled_uploads.clear();
@@ -4071,16 +4090,40 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     let scanning = std::time::Instant::now();
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+        let deferred = list.deferred();
+        if deferred.front_ready && deferred.gpu_writes.is_empty() {
+            // With no `Step::GpuWrite` in this list, `front.copies` and
+            // `front.shadows` are in identical 1:1 order and cover 100% of
+            // the list's `Step::Refresh` spans with zero extra close-time work.
+            debug_assert_eq!(deferred.front.copies.len(), deferred.front.shadows.len());
+            for ((key, ranges, _), (skey, shadow)) in
+                deferred.front.copies.iter().zip(&deferred.front.shadows)
+            {
+                debug_assert_eq!(key, skey);
+                let place = places.entry(*key).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         groups.push((shadow.clone(), RefreshRanges::default()));
                         groups.len() - 1
                     })
                 });
                 if let Some(i) = *place {
-                    groups[i].1.add(*address, *address + *len);
+                    for &(from, to) in ranges.spans() {
+                        groups[i].1.add(from, to);
+                    }
+                }
+            }
+        } else {
+            for step in &deferred.copies {
+                if let Step::Refresh(shadow, address, len) = step {
+                    let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                        shadow.writes_pending().then(|| {
+                            groups.push((shadow.clone(), RefreshRanges::default()));
+                            groups.len() - 1
+                        })
+                    });
+                    if let Some(i) = *place {
+                        groups[i].1.add(*address, *address + *len);
+                    }
                 }
             }
         }
@@ -4920,8 +4963,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
+        let deferred = list.deferred();
+        if deferred.front_ready {
+            for (shadow, address, len) in &deferred.gpu_writes {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !seen.insert((key, *address, *len)) {
                     continue;
@@ -4931,6 +4975,20 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                     back.len() - 1
                 });
                 back[i].1.push((*address, *address + *len));
+            }
+        } else {
+            for step in &deferred.copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    if !seen.insert((key, *address, *len)) {
+                        continue;
+                    }
+                    let i = *places.entry(key).or_insert_with(|| {
+                        back.push((shadow.clone(), Vec::new()));
+                        back.len() - 1
+                    });
+                    back[i].1.push((*address, *address + *len));
+                }
             }
         }
     }
@@ -7247,9 +7305,16 @@ impl Host {
                     // and its own exclusive `PooledPrelude`.
                     unsafe impl Send for PreludeRefs {}
                     unsafe impl Sync for PreludeRefs {}
-                    struct SendCmd(Option<ID3D12CommandList>);
-                    // SAFETY: D3D12 command lists are free-threaded.
-                    unsafe impl Send for SendCmd {}
+                    struct OutSlots(Box<[std::cell::UnsafeCell<Option<ID3D12CommandList>>]>);
+                    // SAFETY: each worker writes exclusively to its disjoint index `k`
+                    // inside `wide_each`, which joins before any slot is read back.
+                    unsafe impl Sync for OutSlots {}
+                    impl OutSlots {
+                        #[inline]
+                        unsafe fn write(&self, k: usize, cmd: Option<ID3D12CommandList>) {
+                            unsafe { *self.0[k].get() = cmd };
+                        }
+                    }
                     let list_ptrs: Vec<*const HostList> =
                         runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
                     let refs = PreludeRefs(
@@ -7258,27 +7323,29 @@ impl Host {
                         borrowed.as_ptr(),
                         non_empty.len(),
                     );
-                    let out: std::sync::Arc<Vec<std::sync::Mutex<SendCmd>>> = std::sync::Arc::new(
+                    let out = OutSlots(
                         (0..non_empty.len())
-                            .map(|_| std::sync::Mutex::new(SendCmd(None)))
-                            .collect(),
+                            .map(|_| std::cell::UnsafeCell::new(None))
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
                     );
-                    let slots = out.clone();
-                    crate::shadow::wide_each(non_empty.len(), move |k| {
+                    let out_ref = &out;
+                    crate::shadow::wide_each(non_empty.len(), |k| {
                         let refs = refs;
                         debug_assert!(k < refs.3);
                         // SAFETY: disjoint index `k` within `non_empty`, distinct `HostList`,
-                        // and exclusive `PooledPrelude` at index `k`.
+                        // exclusive `PooledPrelude` at index `k`, and disjoint output slot `k`.
                         let (run_idx, work) = unsafe { &*refs.1.add(k) };
                         let list = unsafe { &**refs.0.add(*run_idx) };
                         let pooled = unsafe { &*refs.2.add(k) };
                         let cmd = list.record_prelude_work(work, pooled.pair().unwrap());
-                        slots[k].lock().unwrap_or_else(|e| e.into_inner()).0 = cmd;
+                        unsafe { out_ref.write(k, cmd) };
                     });
                     drop(list_ptrs);
                     used_preludes.extend(borrowed);
                     for (k, (run_idx, _)) in non_empty.iter().enumerate() {
-                        recorded_preludes[*run_idx] = out[k].lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                        // SAFETY: `wide_each` has completed; exclusive read of slot `k`.
+                        recorded_preludes[*run_idx] = unsafe { (*out.0[k].get()).take() };
                     }
                 } else {
                     for (run_idx, work) in &non_empty {
@@ -8582,6 +8649,21 @@ impl HostList {
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
+        if syncs.is_empty() && uploads.is_empty() {
+            barriers.extend(states.iter().filter_map(|(_, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
+            return PreludeWork {
+                aliasing,
+                to_copy,
+                syncs,
+                uploads,
+                barriers,
+                touched,
+            };
+        }
         let mut copying: std::collections::HashMap<usize, u32, std::hash::BuildHasherDefault<AddressHash>> =
             std::collections::HashMap::default();
         for (depth, twin, colour) in &syncs {
@@ -9518,7 +9600,11 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        let front_ready = deferred.front_ready;
+        let first_write_idx = deferred.first_write_idx;
+        let skip_front_base = batch.front && !batch.ahead_invalidated && front_ready;
+        for (i, step) in deferred.copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -9590,6 +9676,16 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
+                    if i < first_write_idx
+                        && skip_front_base
+                        && !batch.ahead_invalidated
+                        && (batch.gpu_written_shadows.is_empty()
+                            || !batch
+                                .gpu_written_shadows
+                                .contains(&(std::sync::Arc::as_ptr(shadow) as usize)))
+                    {
+                        continue;
+                    }
                     batch.add(shadow, *address, *len);
                     continue;
                 }
@@ -9626,6 +9722,9 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
+                    batch
+                        .gpu_written_shadows
+                        .insert(std::sync::Arc::as_ptr(shadow) as usize);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
@@ -9902,6 +10001,12 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// Set once any `Step::Copy`, `Step::Placed`, or `Step::Run` invalidates
+    /// `ahead` so `run_deferred` stops skipping pre-write `Step::Refresh` entries.
+    ahead_invalidated: bool,
+    /// Shadows (by address) that have already seen `Step::GpuWrite` earlier in
+    /// this submission so later lists do not skip their `Step::Refresh` entries.
+    gpu_written_shadows: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -10378,6 +10483,40 @@ mod written_spans_tests {
             .collect();
         assert_eq!(joined_keys, direct);
     }
+
+    #[test]
+    fn compact_refreshes_tracks_first_write_and_gpu_writes() {
+        let mut buf_a = vec![0u8; 256 * 1024];
+        let mut buf_b = vec![0u8; 4096];
+        let sa = crate::shadow::Shadow::unbacked(0x1000_0000, buf_a.as_mut_ptr(), 256 * 1024, false);
+        let sb = crate::shadow::Shadow::unbacked(0x2000_0000, buf_b.as_mut_ptr(), 4096, false);
+
+        let mut d = super::Deferred::default();
+        d.copies.push(super::Step::Refresh(sa.clone(), 0x1000_0000, 64));
+        d.copies.push(super::Step::Refresh(sa.clone(), 0x1000_0040, 64));
+        d.copies.push(super::Step::Refresh(sb.clone(), 0x2000_0000, 128));
+        d.copies.push(super::Step::GpuWrite(sa.clone(), 0x1000_0000, 128));
+        d.copies.push(super::Step::Refresh(sa.clone(), 0x1002_0000, 64));
+        d.compact_refreshes();
+
+        assert!(d.front_ready);
+        // Compacted: [Refresh(sa, 0..128), Refresh(sb, 0..128), GpuWrite(sa, 0..128), Refresh(sa, 0x20000..0x20040)]
+        assert_eq!(d.first_write_idx, 2);
+        assert_eq!(d.gpu_writes.len(), 1);
+        assert_eq!((d.gpu_writes[0].1, d.gpu_writes[0].2), (0x1000_0000, 128));
+
+        // Pure-refresh list has 1:1 `front.copies` <-> `front.shadows` with empty `gpu_writes`.
+        let mut d2 = super::Deferred::default();
+        d2.copies.push(super::Step::Refresh(sa.clone(), 0x1000_0000, 64));
+        d2.copies.push(super::Step::Refresh(sb.clone(), 0x2000_0000, 128));
+        d2.compact_refreshes();
+        assert!(d2.gpu_writes.is_empty());
+        assert_eq!(d2.first_write_idx, 2);
+        assert_eq!(d2.front.copies.len(), 2);
+        assert_eq!(d2.front.shadows.len(), 2);
+        assert_eq!(d2.front.copies[0].0, d2.front.shadows[0].0);
+        assert_eq!(d2.front.copies[1].0, d2.front.shadows[1].0);
+    }
 }
 
 /// Whether the fills of a submission's upload memory are done together on
@@ -10497,6 +10636,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.ahead_invalidated = true;
         self.textures.clear();
     }
 
@@ -10507,6 +10647,7 @@ impl Batch {
     /// warm in `self.ahead`.
     fn title_written_range(&mut self, dst: u64, len: u64) {
         self.flush();
+        self.ahead_invalidated = true;
         self.textures.clear();
         if self.ahead.is_empty() || len == 0 {
             return;

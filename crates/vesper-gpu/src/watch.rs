@@ -402,7 +402,9 @@ fn note_write_epoch_page(page: usize, now: u64) {
 /// Snapshot of the guard epoch(s) covering byte range `[from, to)`:
 /// - Fits in 1 bucket (<= 4 MiB aligned): `Some((e0, 0))`
 /// - Spans 2 adjacent buckets (<= 8 MiB): `Some((e0, e1))`
-/// - Empty or > 2 buckets: `None`
+/// - Spans 3..=16 buckets (<= 64 MiB): `Some((sum + 1, mix))` over monotonic u64
+///   bucket epochs (strictly increases if any bucket increments)
+/// - Empty or > 16 buckets: `None`
 ///
 /// Every returned `e0` (and `e1` when 2 buckets) is `>= 1`.
 #[inline]
@@ -420,13 +422,22 @@ pub(crate) fn guard_epoch_of(from: usize, to: usize) -> Option<(u64, u64)> {
         let e0 = GUARD_EPOCH[p0 & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire).max(1);
         let e1 = GUARD_EPOCH[p1 & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire).max(1);
         Some((e0, e1))
+    } else if span < 16 {
+        let mut sum = 0u64;
+        let mut mix = 0u64;
+        for p in p0..=p1 {
+            let e = GUARD_EPOCH[p & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire);
+            sum = sum.wrapping_add(e);
+            mix = mix.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(e);
+        }
+        Some((sum.wrapping_add(1), mix))
     } else {
         None
     }
 }
 
 /// Maximum journal write epoch across the 4 MiB bucket(s) covering byte range
-/// `[from, to)`, when the range spans at most 4 buckets (`<= 16 MiB`).
+/// `[from, to)`, when the range spans at most 64 buckets (`<= 256 MiB`).
 #[inline]
 pub(crate) fn max_write_epoch_in(from: usize, to: usize) -> Option<u64> {
     if from >= to {
@@ -434,7 +445,7 @@ pub(crate) fn max_write_epoch_in(from: usize, to: usize) -> Option<u64> {
     }
     let p0 = from >> EPOCH_SHIFT;
     let p1 = (to - 1) >> EPOCH_SHIFT;
-    if p1 - p0 >= 4 {
+    if p1 - p0 >= 64 {
         return None;
     }
     let mut max = 0u64;
@@ -1090,13 +1101,9 @@ fn forget_watch_reservations(at: usize, len: usize) {
     }
 }
 
-/// Page bounds `(first_page, last_page)` of the registered `MEM_WRITE_WATCH`
-/// reservation containing `at`, if any.
-fn registered_watch_reservation(at: usize) -> Option<(usize, usize)> {
-    if !WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-    }
-    let list = WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+/// Lock-free binary search over a borrowed `WATCH_RESERVATIONS` slice.
+#[inline]
+fn lookup_watch_reservation(list: &[(usize, usize)], at: usize) -> Option<(usize, usize)> {
     let idx = list.partition_point(|&(b, _)| b <= at);
     if idx > 0 {
         let (base, end) = list[idx - 1];
@@ -1105,6 +1112,17 @@ fn registered_watch_reservation(at: usize) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// Page bounds `(first_page, last_page)` of the registered `MEM_WRITE_WATCH`
+/// reservation containing `at`, if any.
+#[allow(dead_code)]
+fn registered_watch_reservation(at: usize) -> Option<(usize, usize)> {
+    if !WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let list = WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    lookup_watch_reservation(&list, at)
 }
 
 /// Cached `VirtualAlloc` reservation bounds (`base_addr -> end_addr`) used
@@ -1252,29 +1270,33 @@ fn ask_ahead_collect(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(us
     let res_aware = watch_reservation();
     let has_watched = WATCH_RES_NONEMPTY.load(std::sync::atomic::Ordering::Acquire);
     let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        // Prefer exact zero-syscall bounds registered by `XMemVirtualAlloc`
-        // (`MEM_WRITE_WATCH`), falling back to `VirtualQuery` only when
-        // `VESPER_WATCH_RESERVATION=1`.
-        let res = registered_watch_reservation(first * PAGE)
-            .or_else(|| if res_aware { reservation(first * PAGE) } else { None });
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= run_max
-            && match res {
-                Some((rb, re)) => last <= re && pieces[k].0 >= rb && pieces[k].1 <= re,
-                None => !has_watched || registered_watch_reservation(pieces[k].0 * PAGE).is_none(),
+    {
+        let watched_guard = has_watched.then(|| WATCH_RESERVATIONS.read().unwrap_or_else(|e| e.into_inner()));
+        let watched_list: &[(usize, usize)] = watched_guard.as_deref().map_or(&[], Vec::as_slice);
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            // Prefer exact zero-syscall bounds registered by `XMemVirtualAlloc`
+            // (`MEM_WRITE_WATCH`), falling back to `VirtualQuery` only when
+            // `VESPER_WATCH_RESERVATION=1`.
+            let res = lookup_watch_reservation(watched_list, first * PAGE)
+                .or_else(|| if res_aware { reservation(first * PAGE) } else { None });
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= run_max
+                && match res {
+                    Some((rb, re)) => last <= re && pieces[k].0 >= rb && pieces[k].1 <= re,
+                    None => !has_watched || lookup_watch_reservation(watched_list, pieces[k].0 * PAGE).is_none(),
+                }
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
             }
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+            runs.push(i..k);
+            i = k;
         }
-        runs.push(i..k);
-        i = k;
     }
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
@@ -7318,11 +7340,12 @@ mod reservation_tests {
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
         };
 
-        // 1) Range coverage checks for guard_epoch_of: 1 bucket, 2 buckets, >2 buckets, empty.
+        // 1) Range coverage checks for guard_epoch_of: 1 bucket, 2 buckets, 3..16 buckets, >16 buckets, empty.
         assert_eq!(guard_epoch_of(0x1000, 0x1000), None);
         assert!(guard_epoch_of(0x4000_0000, 0x4001_0000).is_some_and(|(e0, e1)| e0 >= 1 && e1 == 0));
         assert!(guard_epoch_of(0x403f_0000, 0x4041_0000).is_some_and(|(e0, e1)| e0 >= 1 && e1 >= 1));
-        assert_eq!(guard_epoch_of(0x4000_0000, 0x4081_0000), None);
+        assert!(guard_epoch_of(0x4000_0000, 0x4081_0000).is_some_and(|(e0, _)| e0 >= 1));
+        assert_eq!(guard_epoch_of(0x4000_0000, 0x4000_0000 + (17 << EPOCH_SHIFT)), None);
 
         // SAFETY: test-owned file mapping and view cleaned up before returning.
         unsafe {
@@ -7408,8 +7431,9 @@ mod reservation_tests {
             held.note(page_b, WHOLE, epoch2);
         }
         assert!(max_write_epoch_in(addr_a, addr_b + PAGE).is_some_and(|m| m >= epoch2));
-        // > 4 buckets (> 16 MiB) returns None.
-        assert_eq!(max_write_epoch_in(addr_a, addr_a + (5 << EPOCH_SHIFT)), None);
+        // Up to 64 buckets (256 MiB) is supported; > 64 buckets returns None.
+        assert!(max_write_epoch_in(addr_a, addr_a + (5 << EPOCH_SHIFT)).is_some_and(|m| m >= epoch2));
+        assert_eq!(max_write_epoch_in(addr_a, addr_a + (65 << EPOCH_SHIFT)), None);
     }
 
     #[test]
