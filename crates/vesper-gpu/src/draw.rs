@@ -301,6 +301,16 @@ fn indirect_merge() -> bool {
     crate::toggled!("VESPER_INDIRECT_MERGE")
 }
 
+/// Metadata for a merged [`Pending`] indirect run, recorded only when DRED
+/// tracking is active (`dred_on() || dred_light()`).
+struct PendingNote {
+    pipeline: usize,
+    name: String,
+    kind: u32,
+    arg_addr: u64,
+    user: Vec<u32>,
+}
+
 /// The records a run of indirect calls has asked for and that are not drawn
 /// yet ([`indirect_merge`]): drawn as one `ExecuteIndirect` when the run ends.
 struct Pending {
@@ -309,6 +319,7 @@ struct Pending {
     first: u64,
     step: u32,
     count: u32,
+    note: Option<PendingNote>,
 }
 
 /// Whether indirect draws that read record after record of one argument
@@ -789,7 +800,6 @@ pub(crate) struct State {
     dispatch_run: Option<crate::indirect::DispatchRun>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
-    #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
@@ -2770,8 +2780,7 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                #[cfg(feature = "diagnostics")]
-                {
+                if crate::host::dred_on() || crate::host::dred_light() {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -3988,6 +3997,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.ran_dispatch(p.pso.as_raw() as usize, &p.name, [x, y, z], &self.user);
         self.buffers_written();
         if crate::indirect::dispatch_runs_mode() < 2 {
             self.dispatch_runs_close();
@@ -4505,34 +4515,46 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = p {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
-                    }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     let count = x.min(65_535);
-                    let dispatched = match (launch, plain) {
-                        (None, _) | (Some(_), Some(_)) => {
-                            // SAFETY: an open list with `plain` (or the plain mesh
-                            // pipeline) and everything set by `prepare_with_pso`.
-                            unsafe { l6.DispatchMesh(count, 1, 1) };
-                            true
+                    let dispatched = if count == 0 {
+                        false
+                    } else {
+                        match (launch, plain) {
+                            (None, _) | (Some(_), Some(_)) => {
+                                // SAFETY: an open list with `plain` (or the plain mesh
+                                // pipeline) and everything set by `prepare_with_pso`.
+                                unsafe { l6.DispatchMesh(count, 1, 1) };
+                                true
+                            }
+                            (Some(launch), None) if crate::indirect::launch::now() => {
+                                let ok = crate::indirect::launch::record(
+                                    list,
+                                    launch.roots,
+                                    crate::indirect::launch::Launch::Direct(count),
+                                );
+                                self.host_root_params.invalidate_slots(false, &launch.roots);
+                                ok
+                            }
+                            (Some(_), None) => false,
                         }
-                        (Some(launch), None) if crate::indirect::launch::now() => {
-                            let ok = crate::indirect::launch::record(
-                                list,
-                                launch.roots,
-                                crate::indirect::launch::Launch::Direct(count),
-                            );
-                            self.host_root_params.invalidate_slots(false, &launch.roots);
-                            ok
-                        }
-                        (Some(_), None) => false,
                     };
+                    if dispatched
+                        && let Some(p) = p
+                    {
+                        list.ran_indirect(
+                            p.pso.as_raw() as usize,
+                            &p.name,
+                            crate::host::indirects::DIRECT,
+                            count,
+                            0,
+                            &self.user,
+                        );
+                    }
                     self.drew(list, p);
                     self.mesh_scissor(list, false);
                     if dispatched {
@@ -5423,6 +5445,9 @@ impl State {
         if p.count == 0 {
             return;
         }
+        if let Some(note) = p.note {
+            list.ran_indirect(note.pipeline, &note.name, note.kind, p.count, note.arg_addr, &note.user);
+        }
         // SAFETY: an open list with everything set (the state of the run's
         // first call, unchanged since); the scratch buffer is live.
         unsafe { list.list.ExecuteIndirect(&p.signature, p.count, &p.scratch, p.first, None, 0) };
@@ -5582,6 +5607,10 @@ impl State {
             && crate::indirect::launch::now()
         {
             let offset = args.offset(arguments);
+            if stride < 12 || args.left(arguments) < 12 {
+                why("a mesh record shorter than 12 bytes");
+                return false;
+            }
             if !offset.is_multiple_of(4) {
                 why("a mesh record not 4-byte aligned");
                 return false;
@@ -5599,8 +5628,6 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
-            #[cfg(feature = "diagnostics")]
-            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
             let record = args.gpu(arguments);
             list.keep(&args.buffer);
             self.mesh_scissor(list, true);
@@ -5616,6 +5643,14 @@ impl State {
                 why("no budget for the launch");
                 return false;
             }
+            list.ran_indirect(
+                p.pso.as_raw() as usize,
+                &p.name,
+                crate::host::indirects::LAUNCHED,
+                max,
+                arguments,
+                &self.user,
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -5816,8 +5851,6 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
-        #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
@@ -5848,17 +5881,26 @@ impl State {
                 return true;
             }
             self.flush_indirect(list);
+            let note = (crate::host::dred_on() || crate::host::dred_light()).then(|| PendingNote {
+                pipeline: p.pso.as_raw() as usize,
+                name: p.name.clone(),
+                kind,
+                arg_addr: arguments,
+                user: self.user.clone(),
+            });
             self.pending = Some(Pending {
                 scratch: bounded.clone(),
                 signature: signature.clone(),
                 first: at,
                 step: merge_step as u32,
                 count: 1,
+                note,
             });
             self.drew(list, Some(p));
             return true;
         }
         self.flush_indirect(list);
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, arguments, &self.user);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6580,6 +6622,7 @@ mod record_hash_tests {
             first: 0,
             step: 16,
             count: 3,
+            note: None,
         });
         let before = super::DRAWN.load(std::sync::atomic::Ordering::Relaxed);
         s.flush_indirect(&list);

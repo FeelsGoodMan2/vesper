@@ -2818,12 +2818,15 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Immediately evicts host texture copies whose backing title-memory address
-/// lies inside a freshly unmapped/freed interval in `ranges` (sorted, disjoint
-/// `[start, end)`), once confirmed uncommitted by `VirtualQuery` off-lock.
+/// Evicts host texture copies whose backing title-memory address lies inside a
+/// freshly unmapped/freed interval in `ranges` (sorted, disjoint `[start, end)`),
+/// once confirmed uncommitted by `VirtualQuery` off-lock and past a brief idle
+/// guard so concurrent `host_resource` callers can never race eviction.
 #[cfg(windows)]
 pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
     use std::sync::atomic::Ordering::Relaxed;
+    const UNMAPPED_EVICT_IDLE_MS: u64 = 500;
+    const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 2;
     if ranges.is_empty() {
         return;
     }
@@ -2839,10 +2842,12 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             // SAFETY: `all` holds the walk lock; `Drop for Resource` removes `at` before freeing.
             let r = unsafe { &*(at as *const Resource) };
             let data = r.data() as usize;
+            let used = r.host.used.load(Relaxed);
             if data == 0
-                || r.host.used.load(Relaxed) == 0
+                || used == 0
                 || !fills(&r.desc)
                 || crate::texture::host_wrote(at)
+                || !crate::host::long_ago(used, UNMAPPED_EVICT_IDLE_MS, UNMAPPED_EVICT_IDLE_FRAMES)
             {
                 continue;
             }
@@ -2875,7 +2880,13 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
         {
             let mut all = walked();
             for &(at, data) in chunk {
-                if let Some(host) = try_evict_locked(&mut all, at, Some(data), 0, 0) {
+                if let Some(host) = try_evict_locked(
+                    &mut all,
+                    at,
+                    Some(data),
+                    UNMAPPED_EVICT_IDLE_MS,
+                    UNMAPPED_EVICT_IDLE_FRAMES,
+                ) {
                     let backing = host.backing_bytes();
                     KINDS[2].fetch_add(1, Relaxed);
                     KINDS[3].fetch_add(backing, Relaxed);

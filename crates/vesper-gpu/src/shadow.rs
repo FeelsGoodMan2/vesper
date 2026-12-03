@@ -4117,10 +4117,13 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Immediately evicts unreferenced loose and exact-view shadow copies whose
-/// title-memory span overlaps any unmapped/freed interval in `ranges`
-/// (sorted, disjoint `[start, end)`), without waiting for the idle timeout.
+/// Evicts unreferenced loose and exact-view shadow copies whose title-memory
+/// span overlaps any unmapped/freed interval in `ranges` (sorted, disjoint
+/// `[start, end)`), after a brief idle guard so concurrent list recorders
+/// never race eviction.
 pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
+    const UNMAPPED_EVICT_IDLE_MS: u64 = 500;
+    const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 2;
     if ranges.is_empty() {
         return;
     }
@@ -4133,6 +4136,11 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             for (&key, s) in map.iter() {
                 if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
                     && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(
+                        s.used.load(Ordering::Relaxed),
+                        UNMAPPED_EVICT_IDLE_MS,
+                        UNMAPPED_EVICT_IDLE_FRAMES,
+                    )
                     && crate::host::references(&s.buffer) == 1
                 {
                     keys.push(key);
@@ -4151,6 +4159,11 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             for (&key, (s, _)) in map.iter() {
                 if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
                     && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(
+                        s.used.load(Ordering::Relaxed),
+                        UNMAPPED_EVICT_IDLE_MS,
+                        UNMAPPED_EVICT_IDLE_FRAMES,
+                    )
                     && crate::host::references(&s.buffer) == 1
                 {
                     keys.push(key);

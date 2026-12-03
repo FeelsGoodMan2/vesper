@@ -1348,9 +1348,17 @@ fn create() -> windows::core::Result<Host> {
         }
         // f16 arithmetic in native `half` where the card runs 16-bit operations and
         // rounds a 16-bit FMad once (a dispatch, made here before any title shader
-        // is translated); `VESPER_F16_IN_F32=1` keeps it in f32 on any host.
-        let native16 = !crate::switch::on("VESPER_F16_IN_F32")
-            && vesper_shader::emit::host::Host { device: device.clone() }.native16();
+        // is translated); `VESPER_F16_IN_F32=1` keeps it in f32 on any host, and
+        // `VESPER_HOST_NATIVE16=0|1` lets `vesper warm` workers reuse the parent's
+        // probe without submitting a live GPU compute dispatch per worker.
+        let native16 = match std::env::var("VESPER_HOST_NATIVE16").as_deref() {
+            Ok("1") => !crate::switch::on("VESPER_F16_IN_F32"),
+            Ok("0") => false,
+            _ => {
+                !crate::switch::on("VESPER_F16_IN_F32")
+                    && vesper_shader::emit::host::Host { device: device.clone() }.native16()
+            }
+        };
         tracing::info!(native16, "host native 16-bit float operations");
         vesper_shader::emit::set_host_native16(native16);
         let messages = debug
@@ -1390,6 +1398,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        log_loaded_overlays();
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
         if let Some(why) =
@@ -1458,7 +1467,6 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 #[cfg(test)]
 mod tests {
     /// A list of ours is found by its name, with the debug layer's note or not.
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_is_found_by_the_number_in_its_name() {
         assert_eq!(super::list_number("vesper host list 7"), Some(7));
@@ -1812,8 +1820,7 @@ pub(crate) struct HostList {
     prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
-    /// What its indirect executions ran, for the report of a removed device.
-    #[cfg(feature = "diagnostics")]
+    /// What its indirect executions and mesh dispatches ran, for the report of a removed device.
     indirects: indirects::Shared,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
@@ -1829,6 +1836,9 @@ pub(crate) struct HostList {
     /// Lock-free mirror of `deferred.budget_zeroed`, set after zeroing the
     /// budget for this recording and cleared in [`HostList::reset`].
     budget_zeroed: std::sync::atomic::AtomicBool,
+    /// Whether this recording zeroed `card_budget` using Enhanced Barriers
+    /// (keeping it in `COMMON` without legacy state transitions).
+    budget_enhanced: std::sync::atomic::AtomicBool,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -2350,25 +2360,22 @@ pub(crate) fn dred_faults() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
+struct ListRecord {
+    #[cfg(feature = "diagnostics")]
+    notes: std::sync::Weak<Mutex<Vec<Note>>>,
+    pipelines: std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
+    indirects: std::sync::Weak<Mutex<indirects::Indirects>>,
+}
+
 /// The lists alive while device-removed data is on, by the number their name
-/// ends in, with their marker texts and the pipelines they bind: a report made
-/// on another thread than the one that submits has no lists of its own.
-#[cfg(feature = "diagnostics")]
-#[allow(clippy::type_complexity)]
-static LIST_NOTES: Mutex<
-    std::collections::BTreeMap<
-        u32,
-        (
-            std::sync::Weak<Mutex<Vec<Note>>>,
-            std::sync::Weak<Mutex<std::collections::BTreeSet<String>>>,
-            std::sync::Weak<Mutex<indirects::Indirects>>,
-        ),
-    >,
-> = Mutex::new(std::collections::BTreeMap::new());
+/// ends in, with their pipelines, indirect/mesh executions, and (in diagnostics
+/// builds) marker texts: a report made on another thread than the one that
+/// submits has no lists of its own.
+static LIST_NOTES: Mutex<std::collections::BTreeMap<u32, ListRecord>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// The number in the name of a list of ours ("vesper host list 7", which the
 /// debug layer ends with a note of its own in brackets).
-#[cfg(feature = "diagnostics")]
 fn list_number(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("vesper host list ")?;
     let digits = rest.split(' ').next()?;
@@ -5082,31 +5089,24 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
-            #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
-            #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("vesper host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
-                    all.retain(|_, l| l.0.strong_count() > 0);
+                    all.retain(|_, l| l.pipelines.strong_count() > 0);
                 }
                 all.insert(
                     number,
-                    (
-                        std::sync::Arc::downgrade(&notes),
-                        std::sync::Arc::downgrade(&pipelines),
-                        std::sync::Arc::downgrade(&indirects),
-                    ),
+                    ListRecord {
+                        #[cfg(feature = "diagnostics")]
+                        notes: std::sync::Arc::downgrade(&notes),
+                        pipelines: std::sync::Arc::downgrade(&pipelines),
+                        indirects: std::sync::Arc::downgrade(&indirects),
+                    },
                 );
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            if dred_light() {
-                static NUMBER: AtomicU32 = AtomicU32::new(0);
-                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                name(&list, || format!("vesper host list {number}"));
             }
             Ok(HostList {
                 allocator,
@@ -5119,12 +5119,12 @@ impl Host {
                 has_writing_twin: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
-                #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 budget_gpu: std::sync::atomic::AtomicU64::new(0),
                 budget_zeroed: std::sync::atomic::AtomicBool::new(false),
+                budget_enhanced: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -7507,22 +7507,32 @@ impl Host {
                     .unwrap_or_default();
                     text.push_str(&format!(" of \"{named}\""));
                     // Not one of the caller's: by the name.
+                    let (noted_by_name, bound_by_name, indirects_by_name) = list_number(&named)
+                        .and_then(|n| {
+                            let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                            let rec = all.get(&n)?;
+                            Some((
+                                {
+                                    #[cfg(feature = "diagnostics")]
+                                    {
+                                        rec.notes.upgrade()
+                                    }
+                                    #[cfg(not(feature = "diagnostics"))]
+                                    {
+                                        None::<()>
+                                    }
+                                },
+                                rec.pipelines.upgrade(),
+                                rec.indirects.upgrade(),
+                            ))
+                        })
+                        .unwrap_or((None, None, None));
+                    let indirects = run.map(|r| r.indirects.clone()).or(indirects_by_name);
                     #[cfg(feature = "diagnostics")]
-                    let by_name = list_number(&named).and_then(|n| {
-                        let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-                        all.get(&n).map(|(notes, pipelines, _)| (notes.upgrade(), pipelines.upgrade()))
-                    });
-                    #[cfg(feature = "diagnostics")]
-                    let indirects = run.map(|r| r.indirects.clone()).or_else(|| {
-                        let n = list_number(&named)?;
-                        LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&n)?.2.upgrade()
-                    });
+                    let noted = run.map(|r| r.notes.clone()).or(noted_by_name);
                     #[cfg(not(feature = "diagnostics"))]
-                    #[allow(clippy::type_complexity)]
-                    let by_name: Option<(Option<()>, Option<std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>>)> = None;
-                    #[cfg(feature = "diagnostics")]
-                    let noted = run.map(|r| r.notes.clone()).or_else(|| by_name.as_ref().and_then(|b| b.0.clone()));
-                    let bound = run.map(|r| r.pipelines.clone()).or_else(|| by_name.as_ref().and_then(|b| b.1.clone()));
+                    let _ = noted_by_name;
+                    let bound = run.map(|r| r.pipelines.clone()).or(bound_by_name);
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
                     let markers: Vec<(u32, String)> = noted.map_or_else(Vec::new, |notes| {
@@ -7545,7 +7555,6 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     }
-                    #[cfg(feature = "diagnostics")]
                     if let Some(indirects) = indirects {
                         text.push_str(&indirects_around(history, done as usize, &indirects));
                     }
@@ -7561,7 +7570,51 @@ impl Host {
                 plain = p.pNext;
             }
         }
+        text.push_str(&self.memory_snapshot());
         text
+    }
+
+    /// Live VRAM + RAM + pagefile commit usage queried right when a device
+    /// removal happens (zero runtime cost on healthy frames).
+    fn memory_snapshot(&self) -> String {
+        let mut out = String::new();
+        if let Some(adapter) = &self.adapter {
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: plain DXGI memory info queries on a live adapter.
+            unsafe {
+                if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).is_ok() {
+                    out.push_str(&format!(
+                        "; mem vram={}/{}MB",
+                        local.CurrentUsage >> 20,
+                        local.Budget >> 20
+                    ));
+                }
+                if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).is_ok() {
+                    out.push_str(&format!(
+                        " shared={}/{}MB",
+                        shared.CurrentUsage >> 20,
+                        shared.Budget >> 20
+                    ));
+                }
+            }
+        }
+        let mut status: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX =
+            // SAFETY: POD struct initialized with its exact `dwLength`.
+            unsafe { std::mem::zeroed() };
+        status.dwLength = size_of_val(&status) as u32;
+        // SAFETY: valid `MEMORYSTATUSEX` pointer with `dwLength` set.
+        if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status) } != 0 {
+            let prefix = if out.is_empty() { "; mem " } else { " " };
+            out.push_str(&format!(
+                "{prefix}phys_free={}/{}MB commit_free={}/{}MB",
+                status.ullAvailPhys >> 20,
+                status.ullTotalPhys >> 20,
+                status.ullAvailPageFile >> 20,
+                status.ullTotalPageFile >> 20
+            ));
+        }
+        out
     }
 
     /// Moves the debug layer's messages into our log; returns the first
@@ -7876,6 +7929,7 @@ impl HostList {
             let between = std::mem::take(&mut deferred.between);
             deferred.clear();
             self.budget_zeroed.store(false, Ordering::Release);
+            self.budget_enhanced.store(false, Ordering::Release);
             (backs, pooled, between)
         };
         give_pooled_uploads(pooled_uploads);
@@ -7885,8 +7939,9 @@ impl HostList {
         self.has_twins.store(false, Ordering::Release);
         self.has_writing_twin.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        #[cfg(feature = "diagnostics")]
-        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dred_on() || dred_light() {
+            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -8480,12 +8535,34 @@ impl HostList {
         self.states().is_empty() && self.twins().is_empty()
     }
 
-    /// Notes an indirect execution, while device-removed data is kept
-    /// ([`indirects`]).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
+    /// Notes an indirect execution or mesh dispatch while device-removed data
+    /// is kept (`VESPER_D3D12_DRED=light` or full DRED; [`indirects`]).
+    pub(crate) fn ran_indirect(
+        &self,
+        pipeline: usize,
+        name: &str,
+        kind: u32,
+        count: u32,
+        arg_addr: u64,
+        user: &[u32],
+    ) {
         if dred_on() || dred_light() {
-            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+            self.indirects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(pipeline, name, kind, count, arg_addr, user);
+        }
+    }
+
+    /// Notes a direct compute dispatch (`op 6 DISPATCH`) while device-removed
+    /// data is kept (`VESPER_D3D12_DRED=light` or full DRED; [`indirects`]).
+    pub(crate) fn ran_dispatch(&self, pipeline: usize, name: &str, groups: [u32; 3], user: &[u32]) {
+        if dred_on() || dred_light() {
+            let yz = (u64::from(groups[1]) << 32) | u64::from(groups[2]);
+            self.indirects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(pipeline, name, indirects::DISPATCH, groups[0], yz, user);
         }
     }
 
@@ -8858,8 +8935,10 @@ impl HostList {
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget: common, written as a copy, then left for
-    /// unordered access until the list closes ([`HostList::card_budget_out`]).
+    /// copy of the budget: under Enhanced Barriers (`VESPER_ENHANCED_CLAMP`),
+    /// keeps `card` permanently in `COMMON` (never mixing legacy `ResourceBarrier`
+    /// with Enhanced `D3D12_BUFFER_BARRIER`s); otherwise transitions
+    /// `COMMON -> COPY_DEST -> UNORDERED_ACCESS` until [`HostList::card_budget_out`].
     fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.raw_state().cast::<ID3D12GraphicsCommandList2>() else {
             return;
@@ -8870,6 +8949,28 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        if crate::indirect::enhanced_clamp_list(self).is_some() {
+            // SAFETY: an open list; `card` starts in `COMMON` with no prior
+            // access on this recording, so `WriteBufferImmediate` promotes it
+            // cleanly and the Enhanced buffer barrier publishes the writes to
+            // compute (clamps) and vertex/amplification shading (`launch.hlsl`)
+            // without assigning a legacy resource state.
+            unsafe {
+                let _ = &*self.list;
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                let post = crate::indirect::enhanced_buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                );
+                if self.list.enhanced_buffers(&[post]) {
+                    self.budget_enhanced.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -8902,6 +9003,22 @@ impl HostList {
         else {
             return;
         };
+        if self.budget_enhanced.load(Ordering::Acquire) {
+            // SAFETY: an open list; both buffers are the list's own and stayed
+            // in `COMMON` under Enhanced Barriers throughout this recording.
+            unsafe {
+                let to_copy = crate::indirect::enhanced_buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                let _ = self.list.enhanced_buffers(&[to_copy]);
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            }
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -12174,33 +12291,78 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`: diagnostics builds with
 /// device-removed data on).
-/// For a list that stopped at command `done`: what the indirect executions
-/// there ran, from the one before it to the next barrier (four at most), and
+/// Logs known third-party overlay / DXGI hook DLLs present in this process at
+/// startup (zero per-frame cost; helps triage foreign-module crashes & hangs).
+fn log_loaded_overlays() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    const KNOWN: &[&str] = &[
+        "RTSSHooks64.dll",
+        "DiscordHook64.dll",
+        "graphics-hook64.dll",
+        "SpecialK64.dll",
+        "ReShade64.dll",
+        "OverwolfOverlay64.dll",
+        "GameOverlayRenderer64.dll",
+        "EOSOVH-Win64-Shipping.dll",
+        "NvCamera64.dll",
+        "nvspcap64.dll",
+        "MedalEncoder64.dll",
+        "bdcam64.dll",
+        "fraps64.dll",
+        "dxtory64.dll",
+    ];
+    let mut found = Vec::new();
+    for &dll in KNOWN {
+        let wide: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 module name; read-only handle probe.
+        if unsafe { !GetModuleHandleW(wide.as_ptr()).is_null() } {
+            found.push(dll);
+        }
+    }
+    if !found.is_empty() {
+        tracing::info!(overlays = ?found, "third-party overlay/hook DLLs loaded in process");
+    }
+}
+
+fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
+    *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+}
+
+/// For a list that stopped at command `done`: what the indirect executions,
+/// mesh dispatches, and direct compute dispatches there ran, from the one
+/// before it to the next barrier (four at most), and (in diagnostics builds)
 /// what the heap slots their user data names hold now.
-#[cfg(feature = "diagnostics")]
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
+    let dispatch = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
     let all = all.lock().unwrap_or_else(|e| e.into_inner());
     let mut text = String::new();
     let mut shown = 0;
-    let mesh = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
     for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
-        if shown == 4 || (at > done && *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
+        if shown == 4 || (at > done && is_breadcrumb_barrier(op)) {
             break;
         }
-        if !indirect(op) && !mesh(op) {
+        let (bucket, nth) = if mesh(op) {
+            (indirects::Bucket::Mesh, indirects::before(history, at, mesh))
+        } else if indirect(op) {
+            (indirects::Bucket::Indirect, indirects::before(history, at, indirect))
+        } else if dispatch(op) {
+            (indirects::Bucket::Dispatch, indirects::before(history, at, dispatch))
+        } else {
             continue;
-        }
+        };
         shown += 1;
-        let direct = mesh(op);
-        let nth = if direct { indirects::before(history, at, mesh) } else { indirects::before(history, at, indirect) };
-        let Some((what, words)) = all.nth(nth, direct) else {
+        let Some((what, words)) = all.nth(nth, bucket) else {
             continue;
         };
         text.push_str(&format!("; command {at} ran {what}"));
+        #[cfg(feature = "diagnostics")]
         for (word, slot, what) in crate::descriptor::host::describe_slots(words) {
             text.push_str(&format!(", word {word} slot {slot}: {what}"));
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = words;
     }
     text
 }
@@ -12264,14 +12426,45 @@ mod breadcrumbs {
         assert_eq!(stopped_command(&history, 4, 8), None);
         assert_eq!(stopped_command(&history, u32::MAX, 4), None);
     }
+
+    #[test]
+    fn in_flight_and_indirects_around_respect_enhanced_barriers_and_launched_meshes() {
+        use super::{in_flight, indirects, indirects_around};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER, D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH, D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+        };
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+        ];
+        let flight = in_flight(&history, &[], 3);
+        assert!(flight.starts_with(", commands 2..4 between its barriers:"), "{flight}");
+
+        let all = indirects::Shared::default();
+        {
+            let mut g = all.lock().unwrap();
+            g.note(1, "[mesh 0]", indirects::DIRECT, 8, 0, &[1]);
+            g.note(2, "[compute pass]", indirects::DISPATCH, 32, (16u64 << 32) | 1, &[9]);
+            g.note(3, "[mesh 2, pixel 2]", indirects::LAUNCHED, 1, 0x2000, &[3]);
+            g.note(4, "[compute 0]", 2, 1, 0x3000, &[4]);
+        }
+        let around = indirects_around(&history, 3, &all);
+        assert!(around.contains("command 2 ran [compute pass] (dispatch 32x16x1"), "{around}");
+        assert!(around.contains("command 3 ran [mesh 2, pixel 2] (launched indirect mesh at 0x2000"), "{around}");
+        assert!(!around.contains("[compute 0]"), "must stop at enhanced barrier op 45: {around}");
+    }
 }
 
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
+    let from = history[..done].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
-        .position(barrier)
+        .position(is_breadcrumb_barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut shown = 0;
@@ -12355,6 +12548,31 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_KILLFOCUS {
+        crate::live_controls::set_cursor_locked(false);
+        let _ = crate::live_controls::take_raw_mouse_delta();
+        // SAFETY: release cursor confinement when our window loses focus.
+        let _ = unsafe { ClipCursor(None) };
+    }
+    if message == WM_SETCURSOR && (lparam.0 as u32 & 0xFFFF) == HTCLIENT {
+        static CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if crate::live_controls::cursor_locked() && !crate::live_controls::menu_open() {
+            CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+            // SAFETY: hides the cursor inside our client area while mouse look is locked.
+            unsafe { SetCursor(None) };
+            return LRESULT(1);
+        }
+        if CURSOR_HIDDEN.swap(false, Ordering::Relaxed) {
+            // SAFETY: restores the standard arrow cursor immediately when mouse look unlocks.
+            unsafe {
+                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(Some(arrow));
+                }
+            }
+            return LRESULT(1);
+        }
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

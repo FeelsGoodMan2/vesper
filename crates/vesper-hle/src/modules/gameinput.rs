@@ -114,17 +114,17 @@ const PC_KBM_BUTTONS: [(u8, u32); 26] = [
     (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
 ];
 
-/// Whether PC mouse-look lock (`~` / `F2`) is currently active; read by
-/// `lifecycle` on `WM_SETCURSOR` to auto-hide the Windows cursor inside the
-/// game window's client area while locked.
-#[cfg(windows)]
-static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Returns true while PC mouse-look lock (`~` / `F2`) is active and the
+/// Returns true while PC mouse-look lock (`F2`) is active and the
 /// cursor should be hidden inside the client area.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
-    CURSOR_LOCKED.load(Ordering::Relaxed)
+    vesper_gpu::live_controls::cursor_locked()
+}
+
+/// Clears the global cursor-lock flag immediately (e.g. on `WM_KILLFOCUS`).
+#[cfg(windows)]
+pub(crate) fn unlock_cursor() {
+    vesper_gpu::live_controls::set_cursor_locked(false);
 }
 
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
@@ -165,11 +165,13 @@ fn mouse_invert_y() -> bool {
     vesper_gpu::live_controls::mouse_invert_y()
 }
 
-/// Exponentially smoothed mouse-delta to right-stick velocity converter.
+/// Raw mouse-delta to right-stick converter with radial anti-deadzone and
+/// non-linear curve linearization.
 ///
-/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
-/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
-/// the next rendered frame to sample them while settling cleanly to zero.
+/// The title applies a 25% (`0.25`) radial inner deadzone to right-stick input.
+/// Remapping normalized velocity radially onto `[ANTI_DEADZONE, 1.0]` ensures
+/// even 1-count mouse adjustments break past the deadzone immediately without
+/// floaty trailing inertia or diagonal clamping distortion.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseLook {
@@ -179,9 +181,11 @@ struct MouseLook {
 
 #[cfg(any(windows, test))]
 impl MouseLook {
-    const BASE_SENS: f32 = 0.022;
-    const HALF_LIFE_SECS: f32 = 0.045;
-    const DEADZONE: f32 = 0.015;
+    const BASE_SENS: f32 = 0.018;
+    const HALF_LIFE_SECS: f32 = 0.015;
+    const ANTI_DEADZONE: f32 = 0.255;
+    const RESPONSE_EXP: f32 = 0.78;
+    const REST_EPS: f32 = 0.002;
 
     fn reset(&mut self) {
         self.vx = 0.0;
@@ -193,44 +197,65 @@ impl MouseLook {
         let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
         let scale = Self::BASE_SENS * sens;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
-        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
-        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
-        // Only snap tiny residual decay to zero at rest so low-sensitivity
-        // 1-pixel movements are never dropped.
-        if dx == 0 && self.vx.abs() < Self::DEADZONE {
+        let nx = self.vx * decay + dx as f32 * scale;
+        let ny = self.vy * decay + dy as f32 * scale * y_sign;
+        let raw_r = nx.hypot(ny);
+        if raw_r > 1.0 {
+            self.vx = nx / raw_r;
+            self.vy = ny / raw_r;
+        } else {
+            self.vx = nx;
+            self.vy = ny;
+        }
+        if dx == 0 && dy == 0 && raw_r < Self::REST_EPS {
             self.vx = 0.0;
-        }
-        if dy == 0 && self.vy.abs() < Self::DEADZONE {
             self.vy = 0.0;
+            return (0.0, 0.0);
         }
-        (self.vx, self.vy)
+        let r = self.vx.hypot(self.vy);
+        if r <= f32::EPSILON {
+            return (0.0, 0.0);
+        }
+        let shaped = r.min(1.0).powf(Self::RESPONSE_EXP);
+        let out_r = (Self::ANTI_DEADZONE + (1.0 - Self::ANTI_DEADZONE) * shaped).min(1.0);
+        (self.vx / r * out_r, self.vy / r * out_r)
     }
 }
 
-/// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
-/// chrome or in another app and dragging into the client area never fires
-/// triggers or buttons.
+/// Edge-captured state for mouse buttons (`[LMB, RMB, MMB]` and optional
+/// side buttons) so holding a button on window chrome or in another app and
+/// dragging into the client area never fires triggers or buttons.
 #[cfg(any(windows, test))]
-#[derive(Default)]
-struct MouseButtons {
+struct MouseButtonGuard<const N: usize> {
     seeded: bool,
-    prev: [bool; 3],
-    captured: [bool; 3],
+    prev: [bool; N],
+    captured: [bool; N],
 }
 
 #[cfg(any(windows, test))]
-impl MouseButtons {
+impl<const N: usize> Default for MouseButtonGuard<N> {
+    fn default() -> Self {
+        Self {
+            seeded: false,
+            prev: [false; N],
+            captured: [false; N],
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<const N: usize> MouseButtonGuard<N> {
     fn reset(&mut self) {
         self.seeded = false;
-        self.prev = [false; 3];
-        self.captured = [false; 3];
+        self.prev = [false; N];
+        self.captured = [false; N];
     }
 
-    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+    fn update(&mut self, down: [bool; N], eligible: bool) -> [bool; N] {
         if !self.seeded {
             self.seeded = true;
             self.prev = down;
-            self.captured = [false; 3];
+            self.captured = [false; N];
             return self.captured;
         }
         for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
@@ -244,6 +269,9 @@ impl MouseButtons {
         self.captured
     }
 }
+
+#[cfg(test)]
+type MouseButtons = MouseButtonGuard<3>;
 
 /// Live virtual controller override for automated benchmark piloting/driving.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1670,7 +1698,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1684,8 +1712,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId, HTCLIENT,
-        PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        HTCLIENT, PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
@@ -1731,24 +1759,52 @@ mod host {
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
+        relock_after_menu: bool,
         just_locked: bool,
         toggle_was_down: bool,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
-        mouse_buttons: MouseButtons,
+        mouse_buttons: MouseButtonGuard<5>,
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            if self.mouse_locked {
+                vesper_gpu::live_controls::set_cursor_locked(false);
+                // SAFETY: restore unconfined desktop cursor if host tears down while locked.
+                unsafe { ClipCursor(std::ptr::null()) };
+            }
+        }
     }
 
     impl Host {
         fn set_mouse_locked(&mut self, locked: bool, hwnd: Option<HWND>) {
+            let _ = crate::modules::lifecycle::take_raw_mouse_delta();
             if self.mouse_locked == locked {
+                vesper_gpu::live_controls::set_cursor_locked(locked);
                 return;
             }
             self.mouse_locked = locked;
-            CURSOR_LOCKED.store(locked, Ordering::Release);
+            vesper_gpu::live_controls::set_cursor_locked(locked);
+            if locked {
+                if let Some((l, t, r, b)) = hwnd.and_then(client_rect_screen) {
+                    let clip = RECT {
+                        left: l + 8,
+                        top: t + 8,
+                        right: r - 8,
+                        bottom: b - 8,
+                    };
+                    // SAFETY: confines cursor inside active foreground game client while locked.
+                    unsafe { ClipCursor(&clip) };
+                }
+            } else {
+                // SAFETY: releases cursor confinement immediately on unlock.
+                unsafe { ClipCursor(std::ptr::null()) };
+            }
             if let Some(hwnd) = hwnd {
                 // Prompt the window's UI thread to run WM_SETCURSOR right away
-                // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
+                // so the cursor hides/reappears the instant `F2`/`Esc`/`P`
                 // is pressed, even before moving the mouse.
                 let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
                 // SAFETY: asynchronous post to our own process's foreground window.
@@ -1836,14 +1892,37 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !pc_kbm() || !active || vesper_gpu::live_controls::menu_open() {
-                self.disarm_mouse(foreground_window(), "menu or stand-in inactive");
+            if vesper_gpu::live_controls::menu_open() {
+                if self.mouse_locked {
+                    self.relock_after_menu = true;
+                }
+                self.disarm_mouse(foreground_window(), "menu open");
+                return PadState::default();
+            }
+            if !pc_kbm() || !active {
+                self.relock_after_menu = false;
+                self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
             let Some(hwnd) = foreground_window() else {
+                self.relock_after_menu = false;
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
+
+            // Ensure the dedicated HWND_MESSAGE Raw Input mouse sink is running so
+            // hardware mouse deltas arrive at native polling rate regardless of HWND owner.
+            crate::modules::lifecycle::ensure_raw_input_sink();
+
+            // Automatically restore mouse-look capture after closing the Vesper `~` menu
+            // (e.g. right after adjusting the live Mouse Sensitivity slider).
+            if self.relock_after_menu && !self.mouse_locked {
+                self.relock_after_menu = false;
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.mouse_look.reset();
+                tracing::info!("mouse look re-locked after menu closed");
+            }
 
             let key_down = |vk: i32| {
                 // SAFETY: plain async key state query.
@@ -1854,6 +1933,7 @@ mod host {
             let toggle_down = key_down(0x71);
             if toggle_down && !self.toggle_was_down {
                 let next = !self.mouse_locked;
+                self.relock_after_menu = false;
                 self.set_mouse_locked(next, Some(hwnd));
                 self.just_locked = next;
                 self.mouse_look.reset();
@@ -1864,6 +1944,7 @@ mod host {
             // Esc (0x1B) or P opens the pause menu and frees the mouse so the
             // user is never trapped in mouse-look mode.
             if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                self.relock_after_menu = false;
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
                 self.mouse_look.reset();
@@ -1887,7 +1968,50 @@ mod host {
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
 
-            let (right_x, right_y) = if self.mouse_locked {
+            let frame_hook = vesper_gpu::live_controls::frame_mouse_hook_active();
+            let (right_x, right_y) = if self.mouse_locked && !cursor_locked() {
+                self.set_mouse_locked(false, Some(hwnd));
+                self.just_locked = false;
+                self.mouse_look.reset();
+                (0.0, 0.0)
+            } else if self.mouse_locked && frame_hook {
+                // Frame-synchronized native camera hook (`vesper_loader::mouse_look`) owns
+                // raw mouse deltas directly on the title's per-frame pad/camera update.
+                // Here we only maintain cursor confinement/recentering (plus GetCursorPos
+                // fallback injection if Raw Input registration failed).
+                let cx = c_left + (c_right - c_left) / 2;
+                let cy = c_top + (c_bottom - c_top) / 2;
+                if self.just_locked {
+                    self.just_locked = false;
+                    let _ = crate::modules::lifecycle::take_raw_mouse_delta();
+                    if let Some(anchor) = recenter_cursor(cx, cy) {
+                        self.anchor = anchor;
+                    } else {
+                        self.set_mouse_locked(false, Some(hwnd));
+                        self.mouse_look.reset();
+                        tracing::warn!("mouse look unlocked (cursor warp failed)");
+                    }
+                } else if crate::modules::lifecycle::raw_input_ready() {
+                    if (pos.x - cx).abs() > 32 || (pos.y - cy).abs() > 32 {
+                        let _ = recenter_cursor(cx, cy);
+                    }
+                } else {
+                    let dx = pos.x - self.anchor.0;
+                    let dy = pos.y - self.anchor.1;
+                    if dx != 0 || dy != 0 {
+                        if let Some(anchor) = recenter_cursor(cx, cy) {
+                            self.anchor = anchor;
+                            vesper_gpu::live_controls::push_raw_mouse_delta(dx, dy);
+                        } else {
+                            self.set_mouse_locked(false, Some(hwnd));
+                            self.mouse_look.reset();
+                            tracing::warn!("mouse look unlocked (cursor warp failed)");
+                        }
+                    }
+                }
+                (0.0, 0.0)
+            } else if self.mouse_locked {
+                let (raw_dx, raw_dy) = crate::modules::lifecycle::take_raw_mouse_delta();
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
                 let (dx, dy) = if self.just_locked {
@@ -1900,6 +2024,11 @@ mod host {
                         tracing::warn!("mouse look unlocked (cursor warp failed)");
                     }
                     (0, 0)
+                } else if crate::modules::lifecycle::raw_input_ready() {
+                    if (pos.x - cx).abs() > 32 || (pos.y - cy).abs() > 32 {
+                        let _ = recenter_cursor(cx, cy);
+                    }
+                    (raw_dx, raw_dy)
                 } else {
                     let dx = pos.x - self.anchor.0;
                     let dy = pos.y - self.anchor.1;
@@ -1924,14 +2053,21 @@ mod host {
                     (0.0, 0.0)
                 }
             } else {
+                let _ = crate::modules::lifecycle::take_raw_mouse_delta();
                 self.mouse_look.reset();
                 (0.0, 0.0)
             };
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+            let [lmb, rmb, mmb, xb1, xb2] = self.mouse_buttons.update(
+                [
+                    key_down(0x01),
+                    key_down(0x02),
+                    key_down(0x04),
+                    key_down(0x05),
+                    key_down(0x06),
+                ],
                 self.mouse_locked || in_client,
             );
             let mut pad = PadState {
@@ -1947,6 +2083,12 @@ mod host {
             }
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            }
+            if xb1 {
+                pad.buttons |= B; // Mouse4: Cancel / Melee (B)
+            }
+            if xb2 {
+                pad.buttons |= RIGHT_SHOULDER; // Mouse5: Cover / Handbrake (RB)
             }
             pad
         }
@@ -2559,11 +2701,22 @@ mod tests {
             look.step(0, 0, POLL, 1.0, false);
         }
         assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
-        // Low-sensitivity 1-pixel movement is not swallowed by the rest deadzone.
+        // Low-sensitivity 1-count movement clears the title's 0.25 radial deadzone.
         let (fine_x, _) = look.step(1, 0, POLL, 0.3, false);
         assert!(
-            fine_x > 0.0,
-            "1px low-sens motion should stay non-zero, got {fine_x}"
+            fine_x > 0.25,
+            "1px low-sens motion should clear radial deadzone (>0.25), got {fine_x}"
+        );
+        // Diagonal flicks preserve angular ratio radially without axis clipping.
+        look.reset();
+        let (diag_x, diag_y) = look.step(200, -100, POLL, 1.0, false);
+        assert!(
+            (diag_x.hypot(diag_y) - 1.0).abs() < 1e-4,
+            "saturated flick should lie on unit circle, got ({diag_x}, {diag_y})"
+        );
+        assert!(
+            (diag_x / diag_y - 2.0).abs() < 0.05,
+            "diagonal ratio should stay ~2:1, got ({diag_x}, {diag_y})"
         );
 
         // Strict boolean env parsing rejects "false", "0", " 0 ", and "".

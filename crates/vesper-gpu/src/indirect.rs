@@ -817,6 +817,9 @@ fn clamp_into(
     let before = list.indirect_state(dst);
     let recorded = record_clamp_with(c, CmdList::Rec(&list.list), (dst, before), budget, src, count, spec, ahead);
     if recorded {
+        if spec.2 > 0 {
+            list.ran_dispatch(c.pso.as_raw() as usize, "[vesper indirect clamp]", [spec.2.div_ceil(64), 1, 1], &[]);
+        }
         list.indirect_readable(dst);
     }
     recorded
@@ -901,7 +904,7 @@ fn record_clamp_enhanced(
         if let Some(budget_res) = budget_res {
             pre_bufs[pre_len] = enhanced_buffer_barrier(
                 budget_res,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -919,13 +922,25 @@ fn record_clamp_enhanced(
         );
         pre_len += 1;
     }
-    let post_buf = [enhanced_buffer_barrier(
+    let mut post_buf: [D3D12_BUFFER_BARRIER; 2] = std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
+    post_buf[0] = enhanced_buffer_barrier(
         dst,
         D3D12_BARRIER_SYNC_COMPUTE_SHADING,
         D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-    )];
+    );
+    let mut post_len = 1;
+    if let Some(budget_res) = budget_res {
+        post_buf[post_len] = enhanced_buffer_barrier(
+            budget_res,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
+        post_len += 1;
+    }
     // SAFETY: an open list; live buffers; compute shader + root signature.
     unsafe {
         if pre_len > 0
@@ -944,7 +959,12 @@ fn record_clamp_enhanced(
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.SetComputeRootUnorderedAccessView(4, budget);
         list.list.Dispatch(records.div_ceil(64), 1, 1);
-        list.list.enhanced_buffers(&post_buf);
+        list.ran_dispatch(c.pso.as_raw() as usize, "[vesper indirect clamp]", [records.div_ceil(64), 1, 1], &[]);
+        if !list.list.enhanced_buffers(&post_buf[..post_len])
+            && let Some(budget_res) = budget_res
+        {
+            list.list.barriers(&[uav_barrier_for(budget_res)]);
+        }
     }
     true
 }

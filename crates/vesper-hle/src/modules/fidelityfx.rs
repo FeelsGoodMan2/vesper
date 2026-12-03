@@ -178,10 +178,54 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 static HOST: OnceLock<Host> = OnceLock::new();
+static PRESET_CONFIG: Mutex<Option<PresetConfig>> = Mutex::new(None);
+
+#[derive(Clone, Debug)]
+struct PresetConfig {
+    name: String,
+    expected_render: [u32; 2],
+    expected_output: [u32; 2],
+}
+
+/// Record the launcher/CLI preset label and expected logical dimensions before
+/// title initialization so context creation and HUD telemetry stay aligned
+/// (including custom 0.75x `1920x1080 -> 2560x1440` smart-tier presets).
+pub fn set_configured_preset(name: &str, expected_render: [u32; 2], expected_output: [u32; 2]) {
+    let mut guard = PRESET_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(PresetConfig {
+        name: name.to_owned(),
+        expected_render,
+        expected_output,
+    });
+}
+
+fn configured_preset() -> Option<PresetConfig> {
+    PRESET_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn requested_sharpness() -> Option<Option<f32>> {
+    static SHARPNESS: OnceLock<Option<Option<f32>>> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        let raw = std::env::var("VESPER_FSR_SHARPNESS").ok()?;
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            return Some(None);
+        }
+        t.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| Some(v.clamp(0.0, 1.0)))
+    })
+}
+
 struct Context {
     // Serializes recording and destruction for this particular temporal history.
     live: Mutex<bool>,
     first_dispatch: std::sync::Once,
+    last_dims: Mutex<([u32; 2], [u32; 2])>,
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
     creation: CreateChain,
@@ -237,11 +281,28 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    if !is_fsr_4_1_2(&version) {
+    if !is_fsr_4(&version) {
         tracing::warn!(
             version,
-            "FidelityFX: the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
+            "FidelityFX: the SDK offered no FSR 4.x provider for this adapter; using FSR {version} fallback (for RDNA 2 use Adrenalin 26.10.1+, for RDNA 3 use 26.6.2+)"
         );
+    }
+    if let Some(cfg) = configured_preset() {
+        vesper_gpu::external::set_fsr_status(vesper_gpu::external::FsrStatus {
+            active: true,
+            provider: version.clone(),
+            preset: cfg.name,
+            render_size: cfg.expected_render,
+            output_size: cfg.expected_output,
+        });
+    } else {
+        vesper_gpu::external::set_fsr_status(vesper_gpu::external::FsrStatus {
+            active: true,
+            provider: version.clone(),
+            preset: String::new(),
+            render_size: [0, 0],
+            output_size: [0, 0],
+        });
     }
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
@@ -302,19 +363,39 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     Ok((host, version))
 }
 
-fn wanted_version() -> &'static str {
-    static WANTED: OnceLock<String> = OnceLock::new();
-    WANTED.get_or_init(|| {
-        std::env::var("VESPER_FSR_VERSION")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map_or_else(|| "4.1.2".to_owned(), |v| v.trim().to_owned())
-    })
+fn pinned_version() -> Option<&'static str> {
+    static PINNED: OnceLock<Option<String>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            std::env::var("VESPER_FSR_VERSION")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .as_deref()
 }
 
-fn is_fsr_4_1_2(name: &str) -> bool {
-    name.strip_prefix(wanted_version())
+fn matches_version_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Parses a leading `major.minor.patch` version triple (`4.1.2-beta` -> `(4, 1, 2)`).
+fn parse_semver(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch_raw = parts.next()?;
+    let digits = patch_raw.len() - patch_raw.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    let patch: u32 = patch_raw[..digits].parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_fsr_4(name: &str) -> bool {
+    parse_semver(name).is_some_and(|(major, _, _)| major == 4)
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
@@ -359,22 +440,46 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             offered.push((id, name));
         }
     }
-    choose(offered)
+    let list: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+    tracing::info!(offered = ?list, "FidelityFX: SDK providers available for host GPU");
+    choose_with_pin(offered, pinned_version())
 }
 
 /// The patch number of an FSR 3.1 provider's name (`3.1.5` → 5); `None` for
 /// any other version (`3.10.0`, `2.3.4`, `4.1.2`).
 fn fsr_3_1_patch(name: &str) -> Option<u32> {
-    let patch = name.strip_prefix("3.1.")?;
-    let digits = patch.len() - patch.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    patch[..digits].parse().ok()
+    let (major, minor, patch) = parse_semver(name)?;
+    (major == 3 && minor == 1).then_some(patch)
 }
 
-/// The provider to ask for, of those the SDK offers for the adapter: FSR
-/// 4.1.2 where there is one, otherwise the newest FSR 3.1 (which runs on any
-/// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
+/// The provider to ask for, of those the SDK offers for the adapter: an explicit
+/// `VESPER_FSR_VERSION` pin if offered, otherwise the newest FSR 4.x (e.g.
+/// `4.1.2` across RDNA 2/3/4), otherwise the newest FSR 3.1.x fallback.
+#[cfg(test)]
 fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
-    if let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
+    choose_with_pin(offered, None)
+}
+
+fn choose_with_pin(
+    offered: Vec<(u64, String)>,
+    pin: Option<&str>,
+) -> Result<(u64, String), String> {
+    if let Some(wanted) = pin
+        && let Some(at) = offered
+            .iter()
+            .position(|(_, name)| matches_version_prefix(name, wanted))
+    {
+        return Ok(offered.into_iter().nth(at).unwrap());
+    }
+    let newest_4 = offered
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, name))| {
+            let (major, minor, patch) = parse_semver(name)?;
+            (major == 4).then_some(((minor, patch), at))
+        })
+        .max_by_key(|&(ver, _)| ver);
+    if let Some((_, at)) = newest_4 {
         return Ok(offered.into_iter().nth(at).unwrap());
     }
     let newest = offered
@@ -387,7 +492,7 @@ fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
         None => {
             let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
             Err(format!(
-                "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {}); run without VESPER_PC_FSR or -Fsr4K (VESPER_FSR_4K)",
+                "the SDK offers this adapter neither FSR 4.x nor FSR 3.1 (offered: {}); run without VESPER_PC_FSR or -Fsr4K (VESPER_FSR / VESPER_FSR_4K)",
                 if names.is_empty() { "nothing".into() } else { names.join(", ") }
             ))
         }
@@ -450,6 +555,14 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if let Some(cfg) = configured_preset() {
+        let wanted_w = cfg.expected_render[0].min(upscale.max_output[0]);
+        let wanted_h = cfg.expected_render[1].min(upscale.max_output[1]);
+        if upscale.max_render[0] < wanted_w || upscale.max_render[1] < wanted_h {
+            upscale.max_render[0] = upscale.max_render[0].max(wanted_w);
+            upscale.max_render[1] = upscale.max_render[1].max(wanted_h);
+        }
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -508,11 +621,20 @@ extern "C" fn ffxCreateContext(
         flags = format_args!("{:#x}", upscale.flags),
         "FidelityFX: upscaler context on the host"
     );
+    let preset_name = configured_preset().map(|c| c.name).unwrap_or_default();
+    vesper_gpu::external::set_fsr_status(vesper_gpu::external::FsrStatus {
+        active: true,
+        provider: host.provider_name.clone(),
+        preset: preset_name,
+        render_size: upscale.max_render,
+        output_size: upscale.max_output,
+    });
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
         unsafe { *context } as usize,
         Arc::new(Context {
             live: Mutex::new(true),
             first_dispatch: std::sync::Once::new(),
+            last_dims: Mutex::new(([0, 0], [0, 0])),
             creation: CreateChain {
                 description: upscale,
                 _backend: backend,
@@ -740,14 +862,40 @@ fn record_dispatch(
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+    if let Some(sharpness) = requested_sharpness() {
+        match sharpness {
+            Some(amount) if amount > 0.0 => {
+                dispatch.settings[0] = 1;
+                dispatch.settings[1] = amount.to_bits();
+            }
+            _ => {
+                dispatch.settings[0] = 0;
+                dispatch.settings[1] = 0.0f32.to_bits();
+            }
+        }
+    }
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         vesper_gpu::external::output_written(output);
+        let dims = (dispatch.render_size, output_size);
+        let mut last = ctx.last_dims.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != dims {
+            *last = dims;
+            let preset_name = configured_preset().map(|c| c.name).unwrap_or_default();
+            vesper_gpu::external::set_fsr_status(vesper_gpu::external::FsrStatus {
+                active: true,
+                provider: host.provider_name.clone(),
+                preset: preset_name,
+                render_size: dispatch.render_size,
+                output_size,
+            });
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                provider = host.provider_name,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
@@ -877,18 +1025,27 @@ mod tests {
         names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
     }
 
-    /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
-    /// is what a card without FSR 4 is offered; with neither, said so.
+    /// Newest FSR 4.x where the SDK offers one (e.g. 4.1.2 across RDNA 2/3/4);
+    /// otherwise the newest 3.1.x fallback; with neither, said so.
     #[test]
-    fn the_provider_is_4_1_2_or_else_the_newest_3_1() {
+    fn the_provider_is_newest_4_or_else_the_newest_3_1() {
         assert_eq!(choose(offered(&["3.1.5", "4.1.2", "2.3.4"])), Ok((2, "4.1.2".into())));
         assert_eq!(choose(offered(&["4.1.2 (ML)", "3.1.5"])), Ok((1, "4.1.2 (ML)".into())));
-        assert_eq!(choose(offered(&["2.3.4", "3.1.4", "3.1.5"])), Ok((3, "3.1.5".into())));
+        assert_eq!(choose(offered(&["4.0.3", "4.1.2", "4.2.0"])), Ok((3, "4.2.0".into())));
+        assert_eq!(choose(offered(&["2.3.4", "3.1.4", "3.1.6"])), Ok((3, "3.1.6".into())));
         assert_eq!(choose(offered(&["3.1.10", "3.1.9"])), Ok((1, "3.1.10".into())));
-        // Other versions are not taken for either.
-        assert_eq!(choose(offered(&["4.1.20", "3.1.5", "3.10.0"])), Ok((2, "3.1.5".into())));
-        let none = choose(offered(&["2.3.4", "4.0.3"])).unwrap_err();
-        assert!(none.contains("2.3.4, 4.0.3") && none.contains("-Fsr4K"), "{none}");
+        // Explicit pin overrides the newest 4.x choice.
+        assert_eq!(
+            choose_with_pin(offered(&["3.1.6", "4.1.2", "4.2.0"]), Some("4.1.2")),
+            Ok((2, "4.1.2".into()))
+        );
+        assert_eq!(
+            choose_with_pin(offered(&["3.1.6", "4.1.2"]), Some("3.1.6")),
+            Ok((1, "3.1.6".into()))
+        );
+        // Unrelated major/minor versions are not picked.
+        let none = choose(offered(&["2.3.4", "3.10.0"])).unwrap_err();
+        assert!(none.contains("2.3.4, 3.10.0") && none.contains("-Fsr4K"), "{none}");
         assert!(choose(Vec::new()).unwrap_err().contains("nothing"));
         assert_eq!(fsr_3_1_patch("3.1.5"), Some(5));
         assert_eq!(fsr_3_1_patch("3.1.5-beta"), Some(5));

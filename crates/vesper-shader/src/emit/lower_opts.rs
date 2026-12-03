@@ -1439,6 +1439,15 @@ impl<'a> Lower<'a> {
                 if cur == cand || std::mem::replace(&mut seen[cur], true) {
                     continue;
                 }
+                // A loop-limit guard (`self.counters`) can branch to `abort_block`
+                // (`ret void`) before reaching `cand`, and an `s_barrier` before
+                // `SetMeshOutputCounts` synchronizes lanes before the mesh output
+                // counts are declared. Fall back to static counts in entry.
+                if self.counters.contains_key(&cur)
+                    || p.blocks[cur].insts.iter().any(|inst| inst.name() == "s_barrier")
+                {
+                    return false;
+                }
                 match p.blocks[cur].exit {
                     Exit::End | Exit::Indirect => return false,
                     Exit::Jump(s) => stack.push(s),
@@ -1455,17 +1464,20 @@ impl<'a> Lower<'a> {
         let place = loop {
             let ok = all.get(cand).copied().unwrap_or(false)
                 && !in_loop(cand)
+                && !self.counters.contains_key(&cand)
                 && post_dominates_entry(cand)
                 && exp_blocks.iter().all(|&eb| self.dominates(cand, eb))
                 && if cand == alloc_b {
-                    !p.blocks[cand].insts[..alloc_i]
+                    !self.sections.get(&cand).is_some_and(|secs| {
+                        secs.iter().any(|(&s, sec)| alloc_i > s && alloc_i < sec.end)
+                    }) && !p.blocks[cand].insts[..alloc_i]
                         .iter()
-                        .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+                        .any(|inst| matches!(inst.fields, Fields::Exp { .. }) || inst.name() == "s_barrier")
                 } else {
                     !p.blocks[cand]
                         .insts
                         .iter()
-                        .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+                        .any(|inst| matches!(inst.fields, Fields::Exp { .. }) || inst.name() == "s_barrier")
                 };
             if ok {
                 break cand;
@@ -1481,7 +1493,11 @@ impl<'a> Lower<'a> {
         let m0 = p.blocks[alloc_b].insts[alloc_i].read(Reg::S(crate::ir::M0))?;
 
         let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+        let mut def_phi: HashMap<Value, (usize, usize)> = HashMap::new();
         for (b, blk) in p.blocks.iter().enumerate() {
+            for (pi, phi) in blk.phis.iter().enumerate() {
+                def_phi.insert(phi.value, (b, pi));
+            }
             for (i, inst) in blk.insts.iter().enumerate() {
                 for &(_, w) in &inst.writes {
                     def_inst.insert(w, (b, i));
@@ -1503,36 +1519,107 @@ impl<'a> Lower<'a> {
         };
         let is_group_uniform = |root: Value| -> bool {
             let mut visited = HashSet::new();
+            let mut ctrl_checked = HashSet::new();
             let mut stack = vec![root];
             while let Some(v) = stack.pop() {
-                if !visited.insert(v) || visited.len() > 64 {
+                if !visited.insert(v) {
                     continue;
+                }
+                if visited.len() > 256 {
+                    return false;
                 }
                 if self.bad.contains_key(&v) {
                     return false;
                 }
                 if self.x.io.inputs.iter().any(|&(iv, kind)| {
-                    iv == v && matches!(kind, Input::ThreadIdInGroup(_) | Input::MergedWaveInfo)
+                    iv == v && !matches!(kind, Input::GroupId(_) | Input::MeshGroup)
                 }) {
                     return false;
                 }
                 if let Some(&(db, di)) = def_inst.get(&v) {
+                    if !all.get(db).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    if self
+                        .sections
+                        .get(&db)
+                        .is_some_and(|secs| secs.iter().any(|(&s, sec)| di >= s && di <= sec.end))
+                    {
+                        return false;
+                    }
                     let inst = &p.blocks[db].insts[di];
                     let nm = inst.name();
-                    if nm.starts_with("v_mbcnt") || nm == "s_get_waveid_in_workgroup" {
+                    if nm.starts_with("v_mbcnt")
+                        || nm == "s_get_waveid_in_workgroup"
+                        || nm.contains("permlane")
+                        || nm.contains("atomic")
+                        || nm.contains("bcnt")
+                        || nm.contains("ff1")
+                        || nm.contains("flbit")
+                    {
                         return false;
                     }
                     if matches!(
                         inst.fields,
-                        Fields::Smem { .. } | Fields::Buffer { .. } | Fields::Image { .. }
+                        Fields::Ds { .. }
+                            | Fields::Flat { .. }
+                            | Fields::Vintrp { .. }
+                            | Fields::Exp { .. }
                     ) {
-                        continue;
+                        return false;
                     }
+                    if matches!(&inst.fields, Fields::Valu(valu) if valu.dpp.is_some()) {
+                        return false;
+                    }
+                    // At an all-lane block outside any whole-wave section, EXEC is
+                    // identical (all-active) across every wave in the group, and
+                    // inactive-lane VGPR-preserve reads in `inst.reads` are never used.
+                    let op_reads = crate::ir::operand_reads(p, inst);
                     for &(reg, rv) in &inst.reads {
                         if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
                             continue;
                         }
+                        if !op_reads.contains(&reg) {
+                            continue;
+                        }
                         stack.push(rv);
+                    }
+                } else if let Some(&(pb, pi)) = def_phi.get(&v) {
+                    if !all.get(pb).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    let phi = &p.blocks[pb].phis[pi];
+                    for &arg in &phi.args {
+                        stack.push(arg);
+                    }
+                    // Every branch between `idom[pb]` and `pb` controlling which
+                    // incoming edge runs must also be group-uniform.
+                    let stop = self.idom[pb];
+                    let mut cstack: Vec<usize> = p.blocks[pb].preds.clone();
+                    while let Some(cb) = cstack.pop() {
+                        if self.rpo[cb] == usize::MAX || !ctrl_checked.insert((pb, cb)) {
+                            continue;
+                        }
+                        if !all.get(cb).copied().unwrap_or(false) {
+                            return false;
+                        }
+                        if matches!(p.blocks[cb].exit, Exit::Branch { .. }) {
+                            let Some(br) = p.blocks[cb].insts.last() else {
+                                return false;
+                            };
+                            if br.name().contains("exec") {
+                                return false;
+                            }
+                            for &(reg, rv) in &br.reads {
+                                if matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                                    return false;
+                                }
+                                stack.push(rv);
+                            }
+                        }
+                        if cb != stop && cb != 0 {
+                            cstack.extend(p.blocks[cb].preds.iter().copied());
+                        }
                     }
                 }
             }
@@ -1688,13 +1775,18 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let mask12 = self.s.m.i32(0xFFF);
         let k12 = self.s.m.i32(12);
+        let z = self.s.m.i32(0);
         let v_raw = self.s.m.bin(c, Bin::And, packed, mask12);
         let p_sh = self.s.m.bin(c, Bin::LShr, packed, k12);
         let p_raw = self.s.m.bin(c, Bin::And, p_sh, mask12);
         let v_ok = self.s.m.cmp(c, pred::IULT, v_raw, max_v);
         let verts = self.s.m.select(c, v_ok, v_raw, max_v);
         let p_ok = self.s.m.cmp(c, pred::IULT, p_raw, max_p);
-        let prims = self.s.m.select(c, p_ok, p_raw, max_p);
+        let prims_raw = self.s.m.select(c, p_ok, p_raw, max_p);
+        // Zero vertices with non-zero primitives would make `emit_mesh_zero_prims`
+        // emit vertex index 0 past a 0-vertex Attribute Ring allocation.
+        let has_verts = self.s.m.cmp(c, pred::NE, verts, z);
+        let prims = self.s.m.select(c, has_verts, prims_raw, z);
         self.s
             .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[verts, prims]);
         self.mesh_counts = Some((verts, prims));
@@ -2628,6 +2720,176 @@ mod tests {
             inputs: vec![], outputs: vec![pos], prims: vec![], mesh_stride: 1, native16: false,
         }).unwrap();
         assert!(l_ms.dynamic_mesh_counts);
+    }
+
+    #[test]
+    fn dynamic_mesh_counts_rejects_wave_divergent_and_lds_sources() {
+        let lower_ms = |words: &[u32], layout: Vec<crate::RootParam>| -> super::super::Lowered {
+            let ms = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 10,
+                layout,
+                used: vec![],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: vec![],
+                    clip_cntl: 0,
+                    threads: 128,
+                    max_vertices: 128,
+                    max_primitives: 128,
+                    topology: 2,
+                    lds_bytes: 256,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p_ms = crate::spill::build(&ms).unwrap();
+            let st_ms = structure::structure(&p_ms).unwrap();
+            let res_ms = resource::track(&p_ms, &ms.layout, ms.stage, Some(&st_ms)).unwrap();
+            let io_ms = io::raise(&p_ms, &ms).unwrap();
+            let pos = crate::emit::container::SigElement {
+                name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0,
+                row: Some(0), col: 0, cols: 4, usage: 0xF, half: false,
+            };
+            super::super::lower(&Parts {
+                native: &ms, p: &p_ms, st: &st_ms, io: &io_ms, res: &res_ms,
+                inputs: vec![], outputs: vec![pos], prims: vec![], mesh_stride: 1, native16: false,
+            })
+            .unwrap()
+        };
+
+        // 1. Uniform MeshGroup (v5 -> v_readfirstlane -> v2) -> buffer_load_dword -> v_readfirstlane -> m0: MUST accept.
+        //    (In a mesh shader, user data starts at s8.)
+        let uniform_buf = [
+            0xBE89_0380u32,              // s_mov_b32 s9, 0 (s8 = RootType::Table user_data 0)
+            0xF408_0304, 0xFA00_0000,    // s_load_dwordx4 s[12:15], s[8:9], 0
+            0x7E0C_0505,                 // v_readfirstlane_b32 s6, v5 (MeshGroup)
+            0x7E04_0206,                 // v_mov_b32 v2, s6
+            0xE030_1000, 0x8003_0102,    // buffer_load_dword v1, v2, s[12:15], 0 offen
+            0x7E08_0501,                 // v_readfirstlane_b32 s4, v1
+            0xBEFC_0304,                 // s_mov_b32 m0, s4
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,                 // v_mov_b32 v0, 1.0
+            0x7E02_0280,                 // v_mov_b32 v1, 0
+            0xF800_0941, 0x0000_0001,    // exp prim
+            0xF800_08CF, 0x0000_0000,    // exp pos0 done
+            S_ENDPGM,
+        ];
+        assert!(
+            lower_ms(&uniform_buf, vec![root(RootType::Table, 0, 0)]).dynamic_mesh_counts,
+            "uniform MeshGroup-indexed buffer load must keep dynamic_mesh_counts"
+        );
+
+        // 2. Divergent MergedWaveInfo (s3) -> buffer_load_dword -> v_readfirstlane -> m0: MUST reject!
+        let divergent_wave_buf = [
+            0xBE89_0380u32,              // s_mov_b32 s9, 0
+            0xF408_0304, 0xFA00_0000,    // s_load_dwordx4 s[12:15], s[8:9], 0
+            0x7E04_0203,                 // v_mov_b32 v2, s3 (MergedWaveInfo)
+            0xE030_1000, 0x8003_0102,    // buffer_load_dword v1, v2, s[12:15], 0 offen
+            0x7E08_0501,                 // v_readfirstlane_b32 s4, v1
+            0xBEFC_0304,                 // s_mov_b32 m0, s4
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            !lower_ms(&divergent_wave_buf, vec![root(RootType::Table, 0, 0)]).dynamic_mesh_counts,
+            "MergedWaveInfo-indexed buffer load must NOT use dynamic SetMeshOutputCounts"
+        );
+
+        // 3. Divergent v_mbcnt_lo -> v_readfirstlane -> m0: MUST reject!
+        let divergent_mbcnt = [
+            0xD765_0002u32, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
+            0x7E08_0502,                 // v_readfirstlane_b32 s4, v2
+            0xBEFC_0304,                 // s_mov_b32 m0, s4
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            !lower_ms(&divergent_mbcnt, vec![root(RootType::Constants, 0, 0)]).dynamic_mesh_counts,
+            "v_mbcnt-derived count must NOT use dynamic SetMeshOutputCounts"
+        );
+
+        // 4. LDS ds_read_b32 -> v_readfirstlane -> m0: MUST reject!
+        let lds_alloc = [
+            0x7E00_0280u32,              // v_mov_b32 v0, 0
+            0xD8D8_0000, 0x0100_0000,    // ds_read_b32 v1, v0
+            0x7E08_0501,                 // v_readfirstlane_b32 s4, v1
+            0xBEFC_0304,                 // s_mov_b32 m0, s4
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            !lower_ms(&lds_alloc, vec![root(RootType::Constants, 0, 0)]).dynamic_mesh_counts,
+            "LDS-derived count must NOT use dynamic SetMeshOutputCounts"
+        );
+
+        // 5. Uniform count written into a VGPR that previously held a per-lane value
+        //    (`v_mbcnt` in v2, overwritten unconditionally by `v_mov_b32 v2, s8` at an
+        //    all-lane block): dead inactive-lane preserve read of v2 must NOT reject!
+        let overwritten_vgpr = [
+            0xD765_0002u32, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0 (dead once overwritten)
+            0x7E04_0208,                 // v_mov_b32 v2, s8 (overwrites v2 for all lanes)
+            0x7E08_0502,                 // v_readfirstlane_b32 s4, v2
+            0xBEFC_0304,                 // s_mov_b32 m0, s4
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            lower_ms(&overwritten_vgpr, vec![root(RootType::Constants, 0, 0)]).dynamic_mesh_counts,
+            "unconditional uniform overwrite of a previously per-lane VGPR must keep dynamic_mesh_counts"
+        );
+
+        // 6. s_barrier before GS_ALLOC_REQ in the same block: MUST reject!
+        let barrier_before_alloc = [
+            0xBF8A_0000u32,              // s_barrier
+            0xBEFC_0308,                 // s_mov_b32 m0, s8
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            !lower_ms(&barrier_before_alloc, vec![root(RootType::Constants, 0, 0)]).dynamic_mesh_counts,
+            "s_barrier before GS_ALLOC_REQ must NOT use dynamic SetMeshOutputCounts"
+        );
+
+        // 7. Unbounded loop (gets LOOP_LIMIT abort_block -> ret void) before GS_ALLOC_REQ: MUST reject!
+        //    entry (s_nop 0) -> loop_hdr (word 1): s_sub_u32 s8, s8, 1; s_cmp_gt_u32 s8, 0; s_cbranch_scc1 -3
+        //    -> after: s_mov_b32 m0, s9; s_sendmsg GS_ALLOC_REQ ...
+        let loop_before_alloc = [
+            0xBF80_0000u32,              // s_nop 0 (keeps loop header separate from program entry)
+            0x8088_8108,                 // s_sub_u32 s8, s8, 1 (SOP2: op=1, sdst=s8, ssrc0=s8, ssrc1=129 (lit 1))
+            0xBF08_8008,                 // s_cmp_gt_u32 s8, 0  (SOPC: op=8, ssrc0=s8, ssrc1=128 (lit 0))
+            0xBF85_FFFD,                 // s_cbranch_scc1 -3   (back to s_sub_u32 at word 1)
+            0xBEFC_0309,                 // s_mov_b32 m0, s9
+            0xBF90_0009,                 // s_sendmsg GS_ALLOC_REQ
+            0x7E00_02F2,
+            0x7E02_0280,
+            0xF800_0941, 0x0000_0001,
+            0xF800_08CF, 0x0000_0000,
+            S_ENDPGM,
+        ];
+        assert!(
+            !lower_ms(&loop_before_alloc, vec![root(RootType::Constants, 0, 0)]).dynamic_mesh_counts,
+            "loop-limit guard before GS_ALLOC_REQ must NOT use dynamic SetMeshOutputCounts"
+        );
     }
 
     #[test]

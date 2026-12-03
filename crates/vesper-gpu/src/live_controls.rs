@@ -3,13 +3,18 @@
 //! `vesper-hle` (KBM stand-in toggle, mouse sensitivity, Y-axis invert).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 
 fn parse_flag(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static CURSOR_LOCKED: AtomicBool = AtomicBool::new(false);
+static RAW_MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static RAW_MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+static FRAME_MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
 static TEARING: OnceLock<AtomicBool> = OnceLock::new();
 static KBM: OnceLock<AtomicBool> = OnceLock::new();
 static MOUSE_SENS: OnceLock<AtomicU32> = OnceLock::new();
@@ -28,6 +33,44 @@ pub fn menu_open() -> bool {
 /// Opens or closes the interactive Vesper control menu.
 pub fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Relaxed);
+}
+
+/// Whether PC mouse-look capture (`F2`) is currently locked inside the game window.
+pub fn cursor_locked() -> bool {
+    CURSOR_LOCKED.load(Ordering::Acquire)
+}
+
+/// Sets PC mouse-look cursor lock state shared across GPU window, HLE, and loader hooks.
+pub fn set_cursor_locked(locked: bool) {
+    CURSOR_LOCKED.store(locked, Ordering::Release);
+}
+
+/// Accumulates relative hardware mouse counts from the Raw Input sink.
+pub fn push_raw_mouse_delta(dx: i32, dy: i32) {
+    if dx != 0 {
+        RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+    }
+    if dy != 0 {
+        RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
+/// Atomically drains accumulated relative hardware mouse counts for one game frame.
+pub fn take_raw_mouse_delta() -> (i32, i32) {
+    (
+        RAW_MOUSE_DX.swap(0, Ordering::AcqRel),
+        RAW_MOUSE_DY.swap(0, Ordering::AcqRel),
+    )
+}
+
+/// Whether the frame-synchronized native camera mouse hook is armed in the title image.
+pub fn frame_mouse_hook_active() -> bool {
+    FRAME_MOUSE_HOOK.load(Ordering::Acquire)
+}
+
+/// Records whether the frame-synchronized native camera mouse hook is active.
+pub fn set_frame_mouse_hook_active(active: bool) {
+    FRAME_MOUSE_HOOK.store(active, Ordering::Release);
 }
 
 fn tearing_cell() -> &'static AtomicBool {

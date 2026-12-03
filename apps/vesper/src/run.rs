@@ -60,10 +60,29 @@ pub fn run(
     let fsr = fsr_4k::FsrPreset::requested()?;
     anyhow::ensure!(fsr.is_none() || matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
     let pc_fsr = execute && std::env::var_os("VESPER_PC_FSR").is_some_and(|value| value == "1");
+    let discovered_ffx_dir = || -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(cur_exe) = std::env::current_exe()
+            && let Some(dir) = cur_exe.parent()
+        {
+            candidates.push(dir.join("fidelityfx"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("fidelityfx"));
+        }
+        candidates
+            .into_iter()
+            .find(|d| d.join("amd_fidelityfx_upscaler_dx12.dll").is_file())
+    };
     let fidelityfx_dir = if pc_fsr || fsr.is_some() {
-        Some(cfg.fidelityfx_dir.as_deref().context(
-            "PC FidelityFX requires amd_fidelityfx_upscaler_dx12.dll. Set VESPER_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
-        )?)
+        Some(
+            cfg.fidelityfx_dir
+                .clone()
+                .or_else(discovered_ffx_dir)
+                .context(
+                    "PC FidelityFX requires amd_fidelityfx_upscaler_dx12.dll. Set VESPER_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+                )?,
+        )
     } else {
         None
     };
@@ -79,9 +98,15 @@ pub fn run(
     vesper_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let fsr_output = vesper_loader::resolution::asked_output().unwrap_or((3840, 2160));
     if let Some(preset) = fsr {
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset, [fsr_output.0, fsr_output.1])?;
+        let out = [fsr_output.0, fsr_output.1];
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset, out)?;
+        vesper_hle::modules::fidelityfx::set_configured_preset(
+            preset.display_name(),
+            preset.render_size(out),
+            out,
+        );
     }
-    if let Some(dir) = fidelityfx_dir {
+    if let Some(ref dir) = fidelityfx_dir {
         // Select the provider before the first lookup builds the import registry.
         vesper_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
@@ -288,6 +313,41 @@ pub fn run(
                 vesper_loader::resolution::apply_asked(image.base(), size);
             } else {
                 vesper_loader::resolution::apply_output(image.base(), size);
+            }
+            if let Ok(prompts) = vesper_loader::pc_prompts::apply(
+                image.base(),
+                size,
+                vesper_hle::live_controls::kbm_enabled,
+            ) && prompts.any_hooked()
+            {
+                tracing::info!(
+                    font_capture = prompts.font_capture,
+                    inline_tokens = prompts.inline_tokens,
+                    standalone_icons = prompts.standalone_icons,
+                    icon_measure = prompts.icon_measure,
+                    out_size_store = prompts.out_size_store,
+                    "pc_prompts hooks armed"
+                );
+            }
+            if let Ok(mouse) = vesper_loader::mouse_look::apply(
+                image.base(),
+                size,
+                vesper_loader::mouse_look::MouseCallbacks {
+                    kbm_enabled: vesper_hle::live_controls::kbm_enabled,
+                    cursor_locked: vesper_hle::live_controls::cursor_locked,
+                    menu_open: vesper_hle::live_controls::menu_open,
+                    mouse_sens: vesper_hle::live_controls::mouse_sens,
+                    mouse_invert_y: vesper_hle::live_controls::mouse_invert_y,
+                    take_raw_delta: vesper_hle::live_controls::take_raw_mouse_delta,
+                },
+            ) && (mouse.pad_right_stick || mouse.cam_helper)
+            {
+                vesper_hle::live_controls::set_frame_mouse_hook_active(mouse.pad_right_stick);
+                tracing::info!(
+                    pad_right_stick = mouse.pad_right_stick,
+                    cam_helper = mouse.cam_helper,
+                    "native per-frame mouse camera hooks armed"
+                );
             }
         }
     }
@@ -833,7 +893,7 @@ fn maybe_spawn_boot_shot_probe() {
         .spawn(move || {
             use vesper_hle::bench_telemetry;
             let start = std::time::Instant::now();
-            for &sec in &[10u64, 25, 38, 44, 48, 54, 62] {
+            for &sec in &[62u64, 68, 74, 80, 86, 92] {
                 while start.elapsed().as_secs() < sec {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }

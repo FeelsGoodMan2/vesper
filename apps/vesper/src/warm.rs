@@ -14,13 +14,31 @@ use vesper_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it. Larger batches dramatically cut
-/// redundant D3D12 device initialization and `known-*.bin` scanning overhead.
-const AT_ONCE: usize = 400;
+/// redundant D3D12 device initialization, WDDM driver churn, and `known-*.bin`
+/// scanning overhead while still isolating any single bad pipeline on crash.
+const AT_ONCE: usize = 1500;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// Hard ceiling on concurrent D3D12 warm worker processes. Spawning 16+ D3D12
+/// devices concurrently causes AMD WDDM drivers to fail `D3D12CreateDevice`
+/// with `0x887A0005` (`DXGI_ERROR_DEVICE_REMOVED`).
+const MAX_WARM_JOBS: usize = 12;
+/// Minimum spacing between worker process spawns so parallel workers do not
+/// call `D3D12CreateDevice` simultaneously on the same millisecond.
+const SPAWN_STAGGER: Duration = Duration::from_millis(150);
+/// Retries when a worker cannot open a host D3D12 device (`no-device`).
+const DEVICE_RETRIES: u32 = 8;
+/// Line emitted by a worker when its host D3D12 device is unavailable/removed.
+const NO_DEVICE_LINE: &str = "no-device";
+
+enum WorkerOutcome {
+    Done,
+    NoDevice(usize),
+    Failed(usize, String),
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = vesper_core::Config::load()?;
@@ -80,7 +98,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let cpu_half = (cores / 2).clamp(1, MAX_WARM_JOBS);
+    let max_jobs = std::env::var("VESPER_WARM_MAX_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(cpu_half);
+    let jobs = jobs.unwrap_or(cpu_half).clamp(1, max_jobs);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -157,6 +181,7 @@ fn run_batches(
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
+                    let mut device_retries = 0u32;
                     while !rest.is_empty() {
                         if failure.get().is_some() {
                             return;
@@ -165,7 +190,26 @@ fn run_batches(
                             .context("could not start warm worker")
                             .and_then(|process| child(process, &each));
                         match outcome {
-                            Ok(Some((made, why))) => {
+                            Ok(WorkerOutcome::NoDevice(made)) => {
+                                if made > 0 {
+                                    rest = &rest[made.min(rest.len())..];
+                                    device_retries = 0;
+                                    if rest.is_empty() {
+                                        break;
+                                    }
+                                }
+                                device_retries += 1;
+                                if device_retries > DEVICE_RETRIES {
+                                    let _ = failure.set(anyhow::anyhow!(
+                                        "host D3D12 device unavailable during warm after {DEVICE_RETRIES} retries; reduce --jobs and retry"
+                                    ));
+                                    return;
+                                }
+                                let backoff_ms = (500 * u64::from(device_retries)).min(3000);
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                            }
+                            Ok(WorkerOutcome::Failed(made, why)) => {
+                                device_retries = 0;
                                 let remaining = &rest[made.min(rest.len())..];
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
@@ -178,8 +222,14 @@ fn run_batches(
                                         .context("could not start warm worker")
                                         .and_then(|process| child(process, &each))
                                     {
-                                        Ok(None) => None,
-                                        Ok(Some((_, w))) => Some(w),
+                                        Ok(WorkerOutcome::Done) => None,
+                                        Ok(WorkerOutcome::NoDevice(_)) => {
+                                            // Do not quarantine a pipeline just because the
+                                            // GPU driver refused D3D12 device creation; retry.
+                                            rest = remaining;
+                                            continue;
+                                        }
+                                        Ok(WorkerOutcome::Failed(_, w)) => Some(w),
                                         Err(error) => {
                                             let _ = failure.set(error);
                                             return;
@@ -193,7 +243,7 @@ fn run_batches(
                                 }
                                 rest = after;
                             }
-                            Ok(None) => break,
+                            Ok(WorkerOutcome::Done) => break,
                             Err(error) => {
                                 let _ = failure.set(error);
                                 return;
@@ -214,10 +264,24 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn start_worker(these: &[usize]) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+    static SPAWN_GATE: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = lock(&SPAWN_GATE);
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < SPAWN_STAGGER {
+                std::thread::sleep(SPAWN_STAGGER - elapsed);
+            }
+        }
+        *last = Some(Instant::now());
+    }
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
+    let native16 = if vesper_shader::emit::host_native16() { "1" } else { "0" };
     Command::new(&exe)
         .args(["warm", "--these", &list.join(",")])
+        .env_remove("VESPER_D3D12_DRED")
+        .env("VESPER_HOST_NATIVE16", native16)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -227,7 +291,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<WorkerOutcome> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -237,6 +301,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut no_device = false;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -250,6 +315,10 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
+            if line.trim() == NO_DEVICE_LINE {
+                no_device = true;
+                break;
+            }
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -262,16 +331,19 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         over.store(true, Ordering::Relaxed);
     });
     let status = lock(&process).wait();
+    if no_device {
+        return Ok(WorkerOutcome::NoDevice(made));
+    }
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return Ok(None);
+        return Ok(WorkerOutcome::Done);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    Ok(Some((made, why)))
+    Ok(WorkerOutcome::Failed(made, why))
 }
 
 /// What such a process does.
@@ -280,7 +352,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = vesper_core::Config::load()?;
     vesper_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let ok = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -290,6 +362,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    if !ok {
+        let _ = writeln!(out, "{NO_DEVICE_LINE}");
+        let _ = out.flush();
+        std::process::exit(3);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
@@ -391,6 +468,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, true), (9, 2.0, false)]);
+        assert!(lock(&bad).is_empty());
+    }
+
+    #[test]
+    fn no_device_retries_chunk_without_quarantining_or_refusing() {
+        let attempts = AtomicUsize::new(0);
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| {
+                let n = attempts.fetch_add(1, Ordering::Relaxed);
+                match (n, rest) {
+                    (0, [7, 8, 9]) => fake_child("echo no-device&exit /b 3", Stdio::piped()),
+                    (1, [7, 8, 9]) => fake_child("echo made 7 3.0 1&echo no-device&exit /b 3", Stdio::piped()),
+                    (2, [8, 9]) => fake_child("echo made 8 2.0 1&echo made 9 1.5 1", Stdio::piped()),
+                    _ => panic!("unexpected attempt {n} with {rest:?}"),
+                }
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.0, true), (8, 2.0, true), (9, 1.5, true)]);
         assert!(lock(&bad).is_empty());
     }
 

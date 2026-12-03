@@ -56,6 +56,11 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// The host texture this upload fills.
+    pub(crate) fn texture(&self) -> &ID3D12Resource {
+        &self.copy.texture
+    }
+
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,7 +117,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.grown.load(Relaxed)
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
+        // Only virgin (never-before-used) pooled pieces may upload on the async
+        // COPY queue: recycled pieces require a Direct-queue ALIASING barrier
+        // before their first upload (`host.rs` prelude).
+        || !crate::pool::fresh_unreused(&copy.texture)
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
     {

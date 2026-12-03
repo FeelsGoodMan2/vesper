@@ -351,7 +351,7 @@ pub(super) fn record_with_sources(
         if let Some(budget_res) = budget_res {
             src_barriers[len] = super::enhanced_buffer_barrier(
                 budget_res,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -368,13 +368,25 @@ pub(super) fn record_with_sources(
             );
             len += 1;
         }
-        let post_buf = [super::enhanced_buffer_barrier(
+        let mut post_buf: [D3D12_BUFFER_BARRIER; 2] = std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
+        post_buf[0] = super::enhanced_buffer_barrier(
             dst,
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-        )];
+        );
+        let mut post_len = 1;
+        if let Some(budget_res) = budget_res {
+            post_buf[post_len] = super::enhanced_buffer_barrier(
+                budget_res,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+            post_len += 1;
+        }
         // SAFETY: open host list and live resources.
         unsafe {
             if len > 0
@@ -393,9 +405,15 @@ pub(super) fn record_with_sources(
             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
             list.list.Dispatch(JOBS.div_ceil(64), 1, 1);
-            list.list.enhanced_buffers(&post_buf);
+            list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [JOBS.div_ceil(64), 1, 1], &[]);
+            if !list.list.enhanced_buffers(&post_buf[..post_len])
+                && let Some(budget_res) = budget_res
+            {
+                list.list.barriers(&[super::uav_barrier_for(budget_res)]);
+            }
         }
         return;
     }
     record_with(c, super::CmdList::Rec(&list.list), (dst, before), budget, sources, jobs);
+    list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [JOBS.div_ceil(64), 1, 1], &[]);
 }

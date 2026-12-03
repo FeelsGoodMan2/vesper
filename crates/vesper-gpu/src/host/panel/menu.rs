@@ -1112,7 +1112,7 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
             let tgt_idx = if hud.target_fps >= 60 { 1 } else { 0 };
             draw_segmented(&mut c, row_y(3), &["30 FPS", "60 FPS"], tgt_idx, menu.anim.seg_pos[3], menu.hover_pt);
 
-            draw_row_text(&mut c, 4, menu.focus_row == 4, "UI Scale", "2x auto-activates at 4K displays");
+            draw_row_text(&mut c, 4, menu.focus_row == 4, "UI Scale", "1x through 4K (Auto); manual 2x available");
             let scale_idx = match hud.scale {
                 HudScale::Auto => 0,
                 HudScale::X1 => 1,

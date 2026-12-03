@@ -129,9 +129,9 @@ impl Default for HudSettings {
 }
 
 impl HudSettings {
-    fn effective_scale(&self, height: u32) -> u32 {
+    fn effective_scale(&self, swapchain_height: u32, client_height: Option<u32>) -> u32 {
         match self.scale {
-            HudScale::Auto => auto_scale(height),
+            HudScale::Auto => auto_scale(swapchain_height, client_height),
             HudScale::X1 => 1,
             HudScale::X2 => 2,
         }
@@ -476,6 +476,48 @@ pub(super) struct Snapshot {
     pub(super) inplace_mb: u64,
     pub(super) coalesced_barriers: f32,
     pub(super) history_ms: Vec<f32>,
+    pub(super) fsr: Option<crate::external::FsrStatus>,
+}
+
+/// Short `major.minor` label for an FSR provider version (`"4.1.2"` -> `"FSR 4.1"`).
+fn fsr_short_tag(provider: &str) -> String {
+    let mut parts = provider.split('.');
+    match (parts.next(), parts.next()) {
+        (Some(maj), Some(min)) if !maj.is_empty() && !min.is_empty() => format!("FSR {maj}.{min}"),
+        _ => "FSR".to_owned(),
+    }
+}
+
+/// Compact `render->output` label (`[1920, 1080] -> [2560, 1440]` -> `"1080→1440p"`).
+fn fsr_res_compact(fsr: &crate::external::FsrStatus, fallback_w: u32, fallback_h: u32) -> String {
+    let out_h = if fsr.output_size[1] > 0 { fsr.output_size[1] } else { fallback_h };
+    let ren_h = fsr.render_size[1];
+    if ren_h == 0 {
+        return format!("{}×{}", fallback_w, fallback_h);
+    }
+    if ren_h >= out_h {
+        "NATIVE AA".to_owned()
+    } else {
+        format!("{ren_h}→{out_h}p")
+    }
+}
+
+/// Conservative estimate of native (un-upscaled) FPS for Advanced HUD display
+/// when FSR is actively rendering below output resolution.
+fn estimated_native_fps(s: &Snapshot) -> Option<f64> {
+    let fsr = s.fsr.as_ref()?;
+    let ren_px = f64::from(fsr.render_size[0]) * f64::from(fsr.render_size[1]);
+    let out_px = f64::from(fsr.output_size[0]) * f64::from(fsr.output_size[1]);
+    if ren_px <= 0.0 || out_px <= ren_px || s.frame_ms <= 0.1 {
+        return None;
+    }
+    let pixel_ratio = out_px / ren_px;
+    let est_gpu_ms = s.gpu_ms * (0.25 + 0.75 * pixel_ratio);
+    let est_frame_ms = s.frame_ms.max(est_gpu_ms).max(s.submit_ms);
+    if est_frame_ms <= 0.1 {
+        return None;
+    }
+    Some((1000.0 / est_frame_ms).min(s.fps))
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -1180,7 +1222,12 @@ fn paint_basic_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas {
     let fps_txt = format!("{:.1}", s.fps);
     let end_fps = c.txt_tabular_mid(14.0, 58.0, Weight::Bold, 28, fps_col, &fps_txt);
     let info_x = (end_fps + 8.0).max(84.0);
-    c.txt_tracked_mid(info_x, 50.0, Weight::SemiBold, 8, 0.8, DIM, "FPS");
+    let (fps_lbl, fps_lbl_col) = if s.fsr.is_some() {
+        ("FSR FPS", CRIMSON_SOFT)
+    } else {
+        ("FPS", DIM)
+    };
+    c.txt_tracked_mid(info_x, 50.0, Weight::SemiBold, 8, 0.8, fps_lbl_col, fps_lbl);
     c.txt_tabular_mid(info_x, 65.0, Weight::SemiBold, 13, WHITE, &format!("{:.1} ms", s.frame_ms));
 
     // Inline right stats with quiet 1px vertical separator
@@ -1220,14 +1267,23 @@ fn paint_basic_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas {
     let vram_used_g = s.vram_local.map_or(0.0, |(u, _)| gib(u));
     let vram_pct = (anim.vram_frac * 100.0).clamp(0.0, 100.0);
     let ram_pct = (anim.ram_frac * 100.0).clamp(0.0, 100.0);
+    let (res_lbl, res_val, res_col) = if let Some(ref fsr) = s.fsr {
+        (
+            fsr_short_tag(&fsr.provider),
+            fsr_res_compact(fsr, s.width, s.height),
+            CRIMSON,
+        )
+    } else {
+        ("RES".to_owned(), format!("{}×{}", s.width, s.height), MUTED)
+    };
     let strip = [
-        (14u32, 86u32, "GPU", format!("{}%", s.gpu_pct), anim.gpu_frac, load_color(s.gpu_pct as f32)),
-        (110u32, 92u32, "VRAM", format!("{:.1}G", vram_used_g), anim.vram_frac, load_color(vram_pct)),
-        (212u32, 88u32, "RAM", format!("{:.1}G", s.proc_ram_gb), anim.ram_frac, load_color(ram_pct)),
-        (310u32, 88u32, "RES", format!("{}×{}", s.width, s.height), 1.0, MUTED),
+        (14u32, 86u32, "GPU".to_owned(), format!("{}%", s.gpu_pct), anim.gpu_frac, load_color(s.gpu_pct as f32)),
+        (110u32, 92u32, "VRAM".to_owned(), format!("{:.1}G", vram_used_g), anim.vram_frac, load_color(vram_pct)),
+        (212u32, 88u32, "RAM".to_owned(), format!("{:.1}G", s.proc_ram_gb), anim.ram_frac, load_color(ram_pct)),
+        (310u32, 88u32, res_lbl, res_val, 1.0, res_col),
     ];
     for (x, w, lbl, val, fill_t, col) in strip {
-        c.txt_tracked_mid(x as f32, 134.0, Weight::SemiBold, 8, 0.5, DIM, lbl);
+        c.txt_tracked_mid(x as f32, 134.0, Weight::SemiBold, 8, 0.5, DIM, &lbl);
         c.txt_right_tabular_mid((x + w) as f32, 134.0, Weight::SemiBold, 10, WHITE, &val);
         c.rounded_rect_fill(x, 144, w, 2, 1.0, TRACK, 1.0);
         let fw = ((w as f32) * fill_t.clamp(0.0, 1.0)).round() as u32;
@@ -1252,13 +1308,31 @@ fn paint_advanced_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas
     let fps_txt = format!("{:.1}", s.fps);
     let end_fps = c.txt_tabular_mid(16.0, 66.0, Weight::Bold, 31, fps_col, &fps_txt);
     let ms_x = (end_fps + 9.0).max(94.0);
-    c.txt_tracked_mid(ms_x, 57.0, Weight::SemiBold, 8, 0.8, DIM, "FPS");
+    let (fps_lbl, fps_lbl_col) = if s.fsr.is_some() {
+        ("FSR FPS", CRIMSON_SOFT)
+    } else {
+        ("FPS", DIM)
+    };
+    c.txt_tracked_mid(ms_x, 57.0, Weight::SemiBold, 8, 0.8, fps_lbl_col, fps_lbl);
     c.txt_tabular_mid(ms_x, 73.0, Weight::SemiBold, 14, WHITE, &format!("{:.1} ms", s.frame_ms));
 
     // 3 clean inline metric columns separated by subtle 1px vertical hairlines (NO nested boxes!)
+    let (col2_lbl, col2_val, col2_col) = if s.fsr.is_some() {
+        if let Some(est_nat) = estimated_native_fps(s) {
+            ("EST NATIVE", format!("~{est_nat:.1} fps"), fps_color(est_nat))
+        } else {
+            ("UPSCALER", "Native AA".to_owned(), CRIMSON_SOFT)
+        }
+    } else {
+        (
+            "CPU SUBMIT",
+            format!("{:.1} ms", s.submit_ms),
+            frametime_color(s.submit_ms as f32),
+        )
+    };
     let metrics = [
         (194u32, "GPU TIME", format!("{:.1} ms", s.gpu_ms), frametime_color(s.gpu_ms as f32)),
-        (302u32, "CPU SUBMIT", format!("{:.1} ms", s.submit_ms), frametime_color(s.submit_ms as f32)),
+        (302u32, col2_lbl, col2_val, col2_col),
         (414u32, "1% LOW / MAX", format!("{:.0}f · {:.0}m", s.low1_fps, s.max_ms), fps_color(s.low1_fps)),
     ];
     for (mx, lbl, val, col) in metrics {
@@ -1297,9 +1371,18 @@ fn paint_advanced_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas
     // -----------------------------------------------------------------------
     let gpu_cy = 212.0;
     c.txt_tracked_mid(16.0, gpu_cy, Weight::SemiBold, 9, 0.8, DIM, "GPU");
-    c.txt_mid(46.0, gpu_cy, Weight::SemiBold, 12, WHITE, &trunc(&s.gpu_name, 34));
+    let gpu_max_chars = if s.fsr.is_some() { 24 } else { 34 };
+    c.txt_mid(46.0, gpu_cy, Weight::SemiBold, 12, WHITE, &trunc(&s.gpu_name, gpu_max_chars));
 
-    let res_str = format!("  ·  {}×{}", s.width, s.height);
+    let res_str = if let Some(ref fsr) = s.fsr {
+        format!(
+            "  ·  {} · FSR {}",
+            fsr_res_compact(fsr, s.width, s.height),
+            fsr.provider
+        )
+    } else {
+        format!("  ·  {}×{}", s.width, s.height)
+    };
     let res_w = c.measure_txt(Weight::Medium, 10, &res_str);
     c.txt_right_mid((ADV_W - 16) as f32, gpu_cy, Weight::Medium, 10, MUTED, &res_str);
     let busy_str = format!("{}% busy", s.gpu_pct);
@@ -1716,6 +1799,7 @@ pub(super) struct Panel {
     history: VecDeque<f32>,
     cpu: CpuMeter,
     last_size: (u32, u32),
+    last_client_height: Option<u32>,
     snap: Option<Snapshot>,
     settings: HudSettings,
     hud_anim: HudAnim,
@@ -1768,6 +1852,7 @@ impl Panel {
             history: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (1920, 1080),
+            last_client_height: None,
             snap: None,
             settings: HudSettings::default(),
             hud_anim: HudAnim::new(now),
@@ -1827,6 +1912,7 @@ impl Panel {
     }
 
     pub(super) fn frame(&mut self, hwnd: isize, line: bool) {
+        self.last_client_height = client_rect_px(hwnd).map(|(_, h)| h);
         if f3_pressed() {
             if super::telemetry::play_loading_active() {
                 self.loading_peek = !self.loading_peek;
@@ -1840,7 +1926,7 @@ impl Panel {
                 self.hud_dirty = true;
             }
         }
-        let scale = self.settings.effective_scale(self.last_size.1);
+        let scale = self.settings.effective_scale(self.last_size.1, self.last_client_height);
         if self.menu.poll(hwnd, self.last_size, scale, &mut self.settings) {
             self.menu_dirty = true;
             self.hud_dirty = true;
@@ -1970,6 +2056,7 @@ impl Panel {
             inplace_mb,
             coalesced_barriers: super::rec::last_coalesced(),
             history_ms: self.history.iter().copied().collect(),
+            fsr: crate::external::fsr_status(),
         });
         self.hud_dirty = true;
         if self.menu.open {
@@ -1987,7 +2074,7 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        let scale = self.settings.effective_scale(height);
+        let scale = self.settings.effective_scale(height, self.last_client_height);
 
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -2387,6 +2474,7 @@ mod tests {
             history_ms: (0..90)
                 .map(|i| 40.0 + ((i as f32 * 0.23).sin() * 8.0) + if i == 62 { 24.0 } else { 0.0 })
                 .collect(),
+            fsr: None,
         }
     }
 
@@ -2635,5 +2723,29 @@ mod busy_tests {
         assert_eq!(busy_pct((10, 156_250), (10, 0)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 900)), 0.0);
         assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::{HudScale, HudSettings, auto_scale};
+
+    #[test]
+    fn auto_scale_stays_compact_for_4k_and_sub_4k_windows() {
+        assert_eq!(auto_scale(1080, Some(1080)), 1);
+        assert_eq!(auto_scale(1440, Some(1440)), 1);
+        assert_eq!(auto_scale(2160, Some(1152)), 1);
+        assert_eq!(auto_scale(2160, Some(1440)), 1);
+        assert_eq!(auto_scale(2160, Some(2160)), 1);
+        assert_eq!(auto_scale(2880, Some(2880)), 2);
+        assert_eq!(auto_scale(2880, Some(1440)), 1);
+        assert_eq!(auto_scale(2160, None), 1);
+
+        let mut cfg = HudSettings::default();
+        assert_eq!(cfg.effective_scale(2160, Some(1152)), 1);
+        cfg.scale = HudScale::X2;
+        assert_eq!(cfg.effective_scale(2160, Some(1152)), 2);
+        cfg.scale = HudScale::X1;
+        assert_eq!(cfg.effective_scale(2880, Some(2880)), 1);
     }
 }

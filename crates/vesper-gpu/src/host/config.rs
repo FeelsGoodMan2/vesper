@@ -87,9 +87,9 @@ impl GpuArchConfig {
             Some("rx9070xt" | "9070xt" | "rdna4") => Preset::Rx9070Xt,
             Some("16gb" | "32gb" | "16gb_32gb" | "balanced") => Preset::Vram16Ram32,
             Some("auto") | None => {
-                if looks_rdna4 || (is_amd && hw.vram_mb >= 14 * 1024) {
+                if (looks_rdna4 || is_amd) && hw.vram_mb >= 14 * 1024 && hw.ram_mb >= 24 * 1024 {
                     Preset::Rx9070Xt
-                } else if hw.vram_mb >= 12 * 1024 || hw.ram_mb >= 24 * 1024 {
+                } else if hw.vram_mb >= 12 * 1024 && hw.ram_mb >= 24 * 1024 {
                     Preset::Vram16Ram32
                 } else {
                     Preset::Baseline
@@ -383,6 +383,19 @@ mod tests {
         assert!(cfg.table_batch);
         assert!(cfg.sync_at_submit);
         assert!(cfg.relaxed_cast);
+    }
+
+    #[test]
+    fn small_vram_rdna4_does_not_receive_16gb_preset() {
+        let hw = HardwareProbe {
+            vendor_id: VENDOR_AMD,
+            device_id: 0x7590, // RX 9060 XT 8 GB
+            vram_mb: 8 * 1024,
+            ram_mb: 16 * 1024,
+        };
+        let cfg = GpuArchConfig::from_probe(Some("auto"), hw);
+        assert_eq!(cfg.preset, Preset::Baseline);
+        assert_eq!(cfg.vram_keep_percent, 75);
     }
 
     #[test]

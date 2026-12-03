@@ -2046,6 +2046,7 @@ mod tests {
                 }
                 out.unwrap()
             };
+            let _ = host.log_messages();
             let list = host.new_list().unwrap();
             use windows::core::Interface;
             let list2 = list.list.cast::<ID3D12GraphicsCommandList2>().unwrap();
@@ -2075,6 +2076,11 @@ mod tests {
                     right: 4,
                     bottom: 4,
                 }]);
+                let heaps = [
+                    Some(host.fallback_view_heap().expect("CBV/SRV/UAV heap").clone()),
+                    Some(host.fallback_sampler_heap().expect("sampler heap").clone()),
+                ];
+                list.list.SetDescriptorHeaps(&heaps);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
                 list.list.SetGraphicsRootUnorderedAccessView(0, at);
@@ -2101,8 +2107,9 @@ mod tests {
                 )]);
             }
             list.close();
+            assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error recording launch::record");
             host.execute(&[&list]);
-            host.log_messages();
+            assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error executing launch::record");
             let mut ptr = std::ptr::null_mut();
             // SAFETY: `execute` waited for the card; four bytes were copied.
             unsafe {
@@ -2114,7 +2121,12 @@ mod tests {
         };
         assert_eq!(run(None, &[[5, 1, 1]]), 5, "one record");
         assert_eq!(run(Some(3), &[]), 3, "a count the CPU knows");
-        assert_eq!(run(None, &[[70_000, 1, 1], [7, 0, 1]]), 65_535, "bounded; an empty dimension");
+        assert_eq!(
+            run(None, &[[70_000, 1, 1], [u32::MAX, u32::MAX, u32::MAX], [7, 0, 1]]),
+            0,
+            "unfilled/over-limit records and empty dimensions drop to zero"
+        );
+        assert_eq!(run(None, &[[65_535, 1, 1], [7, 0, 1]]), 65_535, "max valid record; an empty dimension");
         let big = vec![[65_535, 1, 1]; 20];
         assert_eq!(u64::from(run(None, &big)), 16 * 65_535, "records past the budget");
         assert_eq!(((1u64 << 27) / (65_535 * 128)), 16);
