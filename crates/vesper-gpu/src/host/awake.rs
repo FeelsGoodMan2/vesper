@@ -140,6 +140,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             ..Default::default()
         })?;
+        super::name(&queue, || "vesper card awake queue".into());
         let mut sum: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES {
@@ -165,9 +166,10 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
         let sum = sum.ok_or_else(windows::core::Error::empty)?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let mut lists = Vec::new();
-        for _ in 0..2 {
+        for i in 0..2 {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+            super::name(&list, || format!("vesper card awake {i}"));
             list.SetComputeRootSignature(&root);
             list.SetComputeRootUnorderedAccessView(0, sum.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);

@@ -889,7 +889,10 @@ pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
+    let started = STARTED.load(Ordering::Relaxed);
+    let finished = FINISHED.load(Ordering::Relaxed);
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+        0 if started > finished => "between submissions (earlier submissions still in flight on the card)",
         0 => "between submissions (nothing of ours was running on the card)",
         1 => "preparing a submission (nothing of ours was running on the card)",
         2 => "waiting for the card to run a submission",
@@ -902,8 +905,8 @@ pub(crate) fn removal_context() -> String {
         crate::pipeline::library_removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
+        started,
+        finished,
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
@@ -5800,12 +5803,19 @@ impl Host {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                name(&list, || "vesper relay copy fetch".into());
                 list.Close()?;
+                let priority = if config::current().preset == config::Preset::Rx9070Xt {
+                    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                } else {
+                    D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                };
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    Priority: priority,
                     ..Default::default()
                 })?;
+                name(&queue, || "vesper relay copy queue".into());
                 Ok(((allocator, list), queue))
             })()
         });
@@ -8956,6 +8966,24 @@ impl HostList {
                 return Some(gpu);
             }
         }
+        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        #[cfg(not(any(feature = "diagnostics", test)))]
+        if let Some(card) = card {
+            let mut gpu = self.budget_gpu.load(Ordering::Relaxed);
+            if gpu == 0 {
+                // SAFETY: a live buffer.
+                gpu = unsafe { card.GetGPUVirtualAddress() };
+                self.budget_gpu.store(gpu, Ordering::Relaxed);
+            }
+            let mut deferred = self.deferred();
+            if !deferred.budget_zeroed {
+                deferred.budget_zeroed = true;
+                drop(deferred);
+                self.zero_card_budget(card);
+                self.budget_zeroed.store(true, Ordering::Release);
+            }
+            return Some(gpu);
+        }
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -8963,7 +8991,6 @@ impl HostList {
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut gpu = self.budget_gpu.load(Ordering::Relaxed);
         if gpu == 0 {
             // SAFETY: a live buffer.
@@ -9003,20 +9030,22 @@ impl HostList {
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
-    /// the list can zero them itself (`WriteBufferImmediate`).
+    /// the list can zero them itself (`WriteBufferImmediate`). Created and
+    /// kept in `UNORDERED_ACCESS` as its resting state so release recordings
+    /// need no end-of-list UAV drain or readback transition.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = host()?.uav_buffer_in_state(256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
-    /// copy of the budget (`COMMON -> COPY_DEST -> WriteBufferImmediate ->
-    /// UNORDERED_ACCESS` until [`HostList::card_budget_out`]).
+    /// copy of the budget (`UNORDERED_ACCESS -> COPY_DEST -> WriteBufferImmediate ->
+    /// UNORDERED_ACCESS`).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.raw_state().cast::<ID3D12GraphicsCommandList2>() else {
             return;
@@ -9027,15 +9056,15 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list; the buffer is the list's own and rests in
+        // `UNORDERED_ACCESS` at the start of every recording.
         unsafe {
             self.list.barriers(&[transition(
                 card,
-                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            // Flush held barriers (including `COMMON -> COPY_DEST`) and mark GPU
+            // Flush held barriers (including `UNORDERED_ACCESS -> COPY_DEST`) and mark GPU
             // dirty before recording `WriteBufferImmediate` via `ID3D12GraphicsCommandList2`.
             let _ = &*self.list;
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
@@ -9048,31 +9077,40 @@ impl HostList {
     }
 
     /// Before the list closes, if this recording charged the card's copy
-    /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
+    /// of the budget: in diagnostics/test builds copy its notes on mesh records
+    /// to the mapped words (read at the next submission) and return it to its
+    /// `UNORDERED_ACCESS` resting state. Release builds omit this readback and
+    /// its end-of-list UAV drain completely.
     fn card_budget_out(&self) {
-        if !self.budget_zeroed.load(Ordering::Acquire) {
+        #[cfg(not(any(feature = "diagnostics", test)))]
+        {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
-            return;
-        };
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
-        unsafe {
-            self.list.barriers(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.barriers(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+        #[cfg(any(feature = "diagnostics", test))]
+        {
+            if !self.budget_zeroed.load(Ordering::Acquire) {
+                return;
+            }
+            let (Some(Some(card)), Some(Some((mapped, _)))) =
+                (self.card_budget.get(), self.budget.get())
+            else {
+                return;
+            };
+            // SAFETY: an open list; both buffers are the list's own. The
+            // mapped one is promoted from common to the copy destination.
+            unsafe {
+                self.list.barriers(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+                self.list.barriers(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
     }
 
@@ -12241,6 +12279,15 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_in_state(size, D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    /// A device-local unordered-access buffer starting in `initial_state`.
+    pub(crate) fn uav_buffer_in_state(
+        &self,
+        size: u64,
+        initial_state: D3D12_RESOURCE_STATES,
+    ) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12268,7 +12315,7 @@ impl Host {
                 &heap,
                 not_resident_buffer(),
                 &desc,
-                D3D12_RESOURCE_STATE_COMMON,
+                initial_state,
                 None,
                 &mut buffer,
             )
@@ -12370,7 +12417,7 @@ fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
 
 /// For a list that stopped at command `done`: what the indirect executions,
 /// mesh dispatches, and direct compute dispatches there ran, from the one
-/// before it to the next barrier (four at most), and (in diagnostics builds)
+/// before it to the next barrier (sixteen at most), and (in diagnostics builds)
 /// what the heap slots their user data names hold now.
 fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &indirects::Shared) -> String {
     let indirect = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
@@ -12380,7 +12427,7 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
     let mut text = String::new();
     let mut shown = 0;
     for (at, op) in history.iter().enumerate().skip(done.saturating_sub(1)) {
-        if shown == 4 || (at > done && is_breadcrumb_barrier(op)) {
+        if shown == 16 || (at > done && is_breadcrumb_barrier(op)) {
             break;
         }
         let (bucket, nth) = if mesh(op) {
