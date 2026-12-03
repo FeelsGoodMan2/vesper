@@ -610,6 +610,9 @@ impl Work for Job {
         }
         match self {
             Job::Value(wait) => wait.met(),
+            &Job::Wait(fence, value) if late_fence_wait() && crate::host::late() => {
+                crate::fence::completed(fence as This) >= value
+            }
             _ => true,
         }
     }
@@ -620,7 +623,7 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => fence_met(fence, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -677,7 +680,7 @@ impl Work for Job {
                     Job::Joined(_, _, _, _, signals, _) => signals.iter().any(|&(f, v)| f == fence && v >= value),
                     _ => false,
                 };
-                if crate::fence::completed(fence as This) < value && !signalled {
+                if !fence_met(fence, value) && !signalled {
                     return Err(next);
                 }
             }
@@ -1030,10 +1033,27 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
     });
 }
 
+/// Whether GPU-queue fence waits (`Job::Wait`) treat signals already queued
+/// onto the single host D3D12 direct queue (`Late::Signal` -> `Fence::queued`)
+/// as satisfied without stalling for GPU retirement (`VESPER_LATE_FENCE_WAIT=0`
+/// disables; default on).
+fn late_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_LATE_FENCE_WAIT").is_none_or(|v| v != "0"))
+}
+
+fn fence_met(fence: usize, value: u64) -> bool {
+    if late_fence_wait() && crate::host::late() {
+        crate::fence::queued(fence as This) >= value
+    } else {
+        crate::fence::completed(fence as This) >= value
+    }
+}
+
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and
 /// the fence is there already.
 pub(super) fn wait(this: This, fence: This, value: u64) {
-    let always = crate::fence::completed(fence) < value;
+    let always = !fence_met(fence as usize, value);
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
@@ -1364,5 +1384,20 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn queued_fence_satisfies_gpu_wait_before_cpu_completion() {
+        let f = fence();
+        assert_eq!(crate::fence::completed(f as This), 0);
+        assert!(!Job::met(&Ask::Wait(f, 1)));
+        crate::fence::note_queued(f as This, 1);
+        assert_eq!(crate::fence::completed(f as This), 0);
+        if late_fence_wait() && crate::host::late() {
+            assert!(Job::met(&Ask::Wait(f, 1)));
+            assert!(!Job::Wait(f, 1).raises() || !crate::port_journal::on());
+        }
+        crate::fence::set(f as This, 1);
+        assert!(Job::met(&Ask::Wait(f, 1)));
     }
 }

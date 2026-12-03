@@ -37,6 +37,10 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Highest value already submitted onto the single host D3D12 direct queue
+    /// (via `late_signal`) or completed via [`set`]. Used only by GPU-queue
+    /// waits so cross-queue waits do not stall waiting for GPU retirement.
+    queued: AtomicU64,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -57,6 +61,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        queued: AtomicU64::new(initial),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -84,6 +89,18 @@ extern "system" fn release(this: This) -> u32 {
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
+}
+/// Notes that a signal to `value` has been queued onto the single host D3D12
+/// direct queue (without changing the CPU-visible [`completed`] value).
+#[cfg(windows)]
+pub(crate) fn note_queued(this: This, value: u64) {
+    fence(this).queued.fetch_max(value, Ordering::Release);
+}
+/// Highest fence value already queued onto the host D3D12 direct queue or
+/// completed on the CPU.
+#[cfg(windows)]
+pub(crate) fn queued(this: This) -> u64 {
+    fence(this).queued.load(Ordering::Acquire)
 }
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
@@ -133,6 +150,7 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    fence.queued.fetch_max(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -242,5 +260,35 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn note_queued_advances_queued_without_changing_cpu_completed_or_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        assert_eq!(wait(f, 5, event), S_OK);
+
+        assert_eq!(completed(f), 1);
+        assert_eq!(queued(f), 1);
+
+        note_queued(f, 5);
+        assert_eq!(queued(f), 5);
+        assert_eq!(completed(f), 1, "CPU-visible GetCompletedValue must stay at 1");
+        assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+
+        set(f, 5);
+        assert_eq!(completed(f), 5);
+        assert_eq!(queued(f), 5);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+
+        unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }
