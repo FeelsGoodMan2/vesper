@@ -2569,7 +2569,9 @@ impl State {
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
-                list.twin_use(self.depth as This, false, true);
+                // Read-only DSVs (`DEPTH_READ`, all planes read-only) only test
+                // depth and never dirty the colour twin.
+                list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
                 crate::list::ensure_state(list, self.depth as This, depth_target_state);
             }
             if cache {

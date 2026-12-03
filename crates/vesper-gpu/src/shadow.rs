@@ -7570,6 +7570,22 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Checks whether local VRAM has room for a `len`-byte by-address copy (such
+/// as a 64 MiB BVH arena). If the initial 97% headroom check fails, reclaims
+/// rested empty texture pool blocks and re-checks up to 99% of DXGI budget so
+/// BVH arenas stay in GDDR6 rather than spilling permanently to PCIe RAM.
+fn has_by_address_vram_room(host: &crate::host::Host, len: u64) -> bool {
+    if host
+        .video_memory()
+        .is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97)
+    {
+        return true;
+    }
+    crate::pool::reclaim_textures_now();
+    host.video_memory()
+        .is_none_or(|[budget, used, ..]| used + len < budget / 100 * 99)
+}
+
 /// A copy of Vesper-owned by-address memory (`directory`, `vas`, or an arena of
 /// [`crate::memory`]): backed directly by `Card::staging` (or the shared host
 /// buffer when card budget is full) with zero duplicate `VirtualAlloc2` /
@@ -7586,7 +7602,7 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VESPER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = has_by_address_vram_room(host, len);
     let on_card = if room && BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
             BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
@@ -7683,7 +7699,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VESPER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = has_by_address_vram_room(host, len);
     let on_card = if room && BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
             BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);

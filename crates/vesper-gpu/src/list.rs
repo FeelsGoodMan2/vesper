@@ -2892,12 +2892,21 @@ fn decode_sync_shape(flags: u32, _control: u32) -> SyncPlan {
     }
 
     // CB/DB cache invalidate alone orders prior shader/copy writes before
-    // subsequent RT/DS writes without nuking `SyncBefore`.
+    // subsequent RT/DS writes without nuking `SyncBefore` or `SyncAfter`.
     if (flags & CB_DB_INVALIDATE) != 0 {
+        const SYNC_RENDER_TARGET: u32 = 0x20;
+        const SYNC_DEPTH_STENCIL: u32 = 0x40;
+        let mut sync_after = 0u32;
+        if (flags & FLAG_CB_INVALIDATE) != 0 {
+            sync_after |= SYNC_RENDER_TARGET;
+        }
+        if (flags & FLAG_DB_INVALIDATE) != 0 {
+            sync_after |= SYNC_DEPTH_STENCIL;
+        }
         return SyncPlan::Barrier {
             desc: GlobalBarrierDesc {
                 sync_before: SYNC_ALL_SHADING | SYNC_COPY,
-                sync_after: SYNC_ALL,
+                sync_after,
                 access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
                 access_after: ACCESS_COMMON,
             },
@@ -3383,10 +3392,15 @@ fn summarize_barrier_groups_inner(
 ) -> BarrierSummary {
     const SYNC_NONE: u32 = 0;
     const SYNC_ALL: u32 = 0x1;
+    const SYNC_RENDER_TARGET: u32 = 0x20;
+    const SYNC_DEPTH_STENCIL: u32 = 0x40;
     const SYNC_COMPUTE: u32 = 0x80;
+    const SYNC_COPY: u32 = 0x200;
     const SYNC_INDIRECT: u32 = 0x800;
     const SYNC_ALL_SHADING: u32 = 0x1000;
     const SYNC_SPLIT: u32 = 0x8000_0000;
+    const TEX_ALL_STAGES: u32 =
+        SYNC_ALL_SHADING | SYNC_COPY | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL;
 
     const ACCESS_COMMON: u32 = 0;
     const ACCESS_VB: u32 = 0x1;
@@ -3435,7 +3449,7 @@ fn summarize_barrier_groups_inner(
         return out;
     }
 
-    let accumulate = |out: &mut BarrierSummary, mut sb: u32, mut sa: u32, ab: u32, aa: u32| {
+    let accumulate = |out: &mut BarrierSummary, kind: u32, mut sb: u32, mut sa: u32, ab: u32, aa: u32| {
         const SYNC_VERTEX_SHADING: u32 = 0x8;
         let aa_layout = aa != ACCESS_NO_ACCESS && (aa & LAYOUT_EXCLUSIVE) != 0;
         let ab_layout = ab != ACCESS_NO_ACCESS && (ab & LAYOUT_EXCLUSIVE) != 0;
@@ -3460,9 +3474,12 @@ fn summarize_barrier_groups_inner(
         // `SYNC_NONE`, but DO allow concrete `SyncBefore`/`SyncAfter` paired with
         // `ACCESS_COMMON`. Handle `before` and `after` independently so a concrete
         // sync stage (e.g. `RENDER_TARGET`, `DEPTH_STENCIL`) stays scoped instead
-        // of promoting to `SYNC_ALL`.
+        // of promoting to `SYNC_ALL`. For texture (`kind == 1`) acquire/release/
+        // split-end barriers, narrow the `NONE`/`SPLIT` side to `TEX_ALL_STAGES`
+        // (`ALL_SHADING | COPY | RT | DS`) instead of `SYNC_ALL`.
+        let fallback_sync = if kind == 1 { TEX_ALL_STAGES } else { SYNC_ALL };
         if sb == SYNC_NONE || sb == SYNC_SPLIT {
-            sb = SYNC_ALL;
+            sb = fallback_sync;
             out.flags |= BarrierSummary::COMMON_BEFORE;
         } else if ab == ACCESS_COMMON || ab == ACCESS_NO_ACCESS || ab_layout {
             out.flags |= BarrierSummary::COMMON_BEFORE;
@@ -3470,7 +3487,7 @@ fn summarize_barrier_groups_inner(
             out.access_before |= ab;
         }
         if sa == SYNC_NONE || sa == SYNC_SPLIT {
-            sa = SYNC_ALL;
+            sa = fallback_sync;
             out.flags |= BarrierSummary::COMMON_AFTER;
         } else if aa == ACCESS_COMMON || aa == ACCESS_NO_ACCESS || aa_layout {
             out.flags |= BarrierSummary::COMMON_AFTER;
@@ -3600,7 +3617,7 @@ fn summarize_barrier_groups_inner(
                 }
                 #[cfg(not(windows))]
                 let _ = buf_desc;
-                accumulate(&mut out, sb, sa, ab, aa);
+                accumulate(&mut out, g.kind, sb, sa, ab, aa);
             }
         }
     }
@@ -4228,16 +4245,17 @@ mod tests {
             num: 1,
             barriers: split_end_tex.as_ptr().cast(),
         }];
+        const TEX_ALL_STAGES: u32 = 0x1000 | 0x200 | 0x20 | 0x40;
         let s_tex = summarize_barrier_groups(1, g_se_tex.as_ptr().cast());
         assert!(s_tex.needs_sync());
-        assert_eq!((s_tex.sync_before, s_tex.sync_after, s_tex.access_after), (SYNC_ALL, SYNC_PS, ACCESS_SRV));
+        assert_eq!((s_tex.sync_before, s_tex.sync_after, s_tex.access_after), (TEX_ALL_STAGES, SYNC_PS, ACCESS_SRV));
         #[cfg(windows)]
         {
             use windows::Win32::Graphics::Direct3D12::{
-                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_SYNC,
             };
             let g = s_tex.to_global_barrier();
-            assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+            assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC(TEX_ALL_STAGES as i32));
             assert_eq!(g.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
             assert_eq!(g.SyncAfter, D3D12_BARRIER_SYNC(SYNC_PS as i32));
             assert_eq!(g.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
@@ -4631,6 +4649,40 @@ mod tests {
         assert_eq!(classify_texture_direct_transition(0x10, 0x20, 0x80, 0x8), None); // SRV -> RT rejected
         assert_eq!(classify_texture_direct_transition(0x20, 0x80, 0x8, 0x10), None); // RT -> UAV rejected
         assert_eq!(classify_texture_direct_transition(0x8000_0000, 0x10, 0x8, 0x80), None); // SPLIT rejected
+
+        // CB/DB invalidate alone narrows `SyncAfter` to RT/DS instead of `SYNC_ALL`.
+        match decode_sync_shape(0x0200_0000, 0) {
+            SyncPlan::Barrier { desc, covers_all_uavs } => {
+                assert!(covers_all_uavs);
+                assert_eq!(desc.sync_before, 0x1000 | 0x200);
+                assert_eq!(desc.sync_after, 0x20);
+                assert_eq!(desc.access_before, 0x10 | 0x400);
+                assert_eq!(desc.access_after, 0);
+            }
+            other => panic!("expected narrowed CB_INVALIDATE barrier, got {other:?}"),
+        }
+        match decode_sync_shape(0x0600_0000, 0) {
+            SyncPlan::Barrier { desc, .. } => {
+                assert_eq!(desc.sync_after, 0x20 | 0x40);
+            }
+            other => panic!("expected narrowed CB+DB_INVALIDATE barrier, got {other:?}"),
+        }
+
+        // Texture acquire/release narrows `SYNC_NONE` side to `TEX_ALL_STAGES` (`0x1260`), never `SYNC_ALL`.
+        #[repr(C)]
+        struct TexB([u32; 16]);
+        let tex_acq = [TexB([0, 0x20, 0x8000_0000, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        let g_tex_acq = [TitleBarrierGroup { kind: 1, num: 1, barriers: tex_acq.as_ptr().cast() }];
+        let s_tex_acq = summarize_barrier_groups(1, g_tex_acq.as_ptr().cast());
+        assert!(s_tex_acq.needs_sync());
+        assert_eq!(s_tex_acq.sync_before, 0x1000 | 0x200 | 0x20 | 0x40);
+        assert_eq!(s_tex_acq.sync_after, 0x20);
+        let tex_rel = [TexB([0x80, 0, 0x10, 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        let g_tex_rel = [TitleBarrierGroup { kind: 1, num: 1, barriers: tex_rel.as_ptr().cast() }];
+        let s_tex_rel = summarize_barrier_groups(1, g_tex_rel.as_ptr().cast());
+        assert!(s_tex_rel.needs_sync());
+        assert_eq!(s_tex_rel.sync_before, 0x80);
+        assert_eq!(s_tex_rel.sync_after, 0x1000 | 0x200 | 0x20 | 0x40);
 
         // Scoped buffer barrier normalizer preserves concrete accesses and widens indirect/VB/IB.
         let scoped = normalize_scoped_buffer_sync(0x80, 0x800, 0x10, 0x200).unwrap();

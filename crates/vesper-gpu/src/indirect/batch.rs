@@ -46,10 +46,12 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
+#if CHECK_BUDGET
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -65,16 +67,23 @@ uint load(uint source, uint at) {
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
+#if !CHECK_BUDGET
+    if (!active) {
+        return;
+    }
+#endif
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
+#if CHECK_BUDGET
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -113,6 +122,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         cost *= job.x >> 16;
     }
+#if CHECK_BUDGET
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -180,6 +190,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+#endif
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
@@ -325,7 +336,7 @@ pub(super) fn record_with_sources(
 ) {
     list.time_tag("indirect_clamp");
     if super::enhanced_clamp_list(list).is_some() {
-        let budget_res = list.budget_resource();
+        let budget_res = super::budget_enabled().then(|| list.budget_resource()).flatten();
         let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
             std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
         let mut len = 0usize;

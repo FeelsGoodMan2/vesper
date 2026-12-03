@@ -987,6 +987,23 @@ mod tests {
                 ),
                 AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
             },
+            // Narrowed texture acquire/release (`ALL_SHADING | COPY | RT | DS`, `0x1260`) -> RT
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_COPY
+                    | D3D12_BARRIER_SYNC_RENDER_TARGET
+                    | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+            // Narrowed `CB_DB_INVALIDATE`: `ALL_SHADING | COPY` (`UAV | COPY_DEST`) -> `RT | DS` (`COMMON`)
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
         ];
 
         let info_queue = host.device.cast::<ID3D12InfoQueue>().ok();
