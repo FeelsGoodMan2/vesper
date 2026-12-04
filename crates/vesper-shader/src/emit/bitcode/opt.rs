@@ -544,6 +544,9 @@ impl Module {
                 if passes & (FOLD | EXT_FOLD) != 0 {
                     changed |= self.prune();
                 }
+                if passes & EXT_FOLD != 0 {
+                    changed |= self.simplify_cfg();
+                }
                 if passes & (LICM | SPEC_LICM) != 0 {
                     changed |= self.licm(passes & LICM != 0, passes & SPEC_LICM != 0);
                 }
@@ -554,6 +557,9 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if passes & EXT_FOLD != 0 && self.simplify_cfg() {
+                self.drop_dead();
+            }
         }
     }
 
@@ -778,56 +784,228 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        let mut visiting = Vec::new();
+        self.bounded_inner(v, depth, &mut visiting)
+    }
+
+    fn bounded_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
+        if visiting.contains(&i) {
+            return None;
+        }
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
+        visiting.push(i);
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
-        match &self.insts[i as usize].op {
+        let res = match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
-                _ => None,
-            },
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
-            Op::Call(_, args) => {
+            Op::Cast(Cast::Bitcast, x) => {
+                if self.int_bits(self.type_of(*x)) == Some(32) {
+                    self.bounded_bits(*x, depth, visiting)
+                } else if let V::Inst(j) = *x
+                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
+                    && self.type_of(y) == self.type_of(v)
+                {
+                    self.bounded_inner(y, depth, visiting)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting)?;
+                held(ba + bb)
+            }
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting)?;
+                held(ba.max(bb) + 1.0)
+            }
+            Op::Select(_, a, b) => {
+                let ba = self.bounded_inner(*a, depth, visiting)?;
+                let bb = self.bounded_inner(*b, depth, visiting)?;
+                Some(ba.max(bb))
+            }
+            Op::Phi(incoming) => {
+                if incoming.is_empty() || incoming.len() > 8 {
+                    None
+                } else {
+                    let mut bound = f32::NEG_INFINITY;
+                    let mut ok = true;
+                    for &(val, _) in incoming {
+                        match self.bounded_inner(val, depth, visiting) {
+                            Some(b) => bound = bound.max(b),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(bound)
+                }
+            }
+            Op::Call(_, args) => (|| {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
                     // Saturated, a fraction, a cosine or sine (of a number).
                     (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (6, [x]) => self.bounded_inner(*x, depth, visiting),
+                    (22 | 12 | 13, [x]) => self.bounded_inner(*x, depth, visiting).map(|_| 0.0),
+                    (26..=29, [x]) => held(self.bounded_inner(*x, depth, visiting)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
                     // minimum (36) of a constant and a maximum of another.
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                    (35 | 36, [a, b]) => match (
+                        self.bounded_inner(*a, depth, visiting),
+                        self.bounded_inner(*b, depth, visiting),
+                    ) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let (inner, k) =
+                                if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            let k = self
+                                .float_k(k)
+                                .and_then(|_| self.bounded_inner(k, depth, visiting))?;
                             let V::Inst(j) = inner else { return None };
-                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                                return None;
+                            };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                            Some(k.max(self.bounded_inner(*low, depth, visiting)?))
                         }
                     },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    (46, [a, b, c]) => {
+                        let ba = self.bounded_inner(*a, depth, visiting)?;
+                        let bb = self.bounded_inner(*b, depth, visiting)?;
+                        let bc = self.bounded_inner(*c, depth, visiting)?;
+                        held((ba + bb).max(bc) + 1.0)
+                    }
                     _ => None,
+                }
+            })(),
+            _ => None,
+        };
+        visiting.pop();
+        res
+    }
+
+    /// Cycle-safe finiteness bound for an `i32` value holding IEEE 754 `f32`
+    /// bit patterns (VGPR merges through `phi i32` / `select i32` / sign-bit masks).
+    fn bounded_bits(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f32> {
+        if let Some((32, k)) = self.int_k(v) {
+            let f = f32::from_bits(k as u32);
+            return f.is_finite().then(|| f.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        if visiting.contains(&i) {
+            return None;
+        }
+        let depth = depth.checked_sub(1)?;
+        visiting.push(i);
+        let res = match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if self.types[self.type_of(*y).0 as usize] == TypeDef::Float =>
+            {
+                self.bounded_inner(*y, depth, visiting)
+            }
+            Op::Select(_, a, b) => {
+                let ba = self.bounded_bits(*a, depth, visiting)?;
+                let bb = self.bounded_bits(*b, depth, visiting)?;
+                Some(ba.max(bb))
+            }
+            Op::Phi(incoming) => {
+                if incoming.is_empty() || incoming.len() > 8 {
+                    None
+                } else {
+                    let mut bound = f32::NEG_INFINITY;
+                    let mut ok = true;
+                    for &(val, _) in incoming {
+                        match self.bounded_bits(val, depth, visiting) {
+                            Some(b) => bound = bound.max(b),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(bound)
+                }
+            }
+            // Bitwise sign-bit manipulation on IEEE 754 f32 bits (`fabs`/`fneg`/`-fabs`)
+            // preserves exact finiteness and magnitude.
+            Op::Bin(Bin::And, a, b) => {
+                if self.int_k(*b).is_some_and(|(bits, k)| bits == 32 && (k as u32) == 0x7FFF_FFFF) {
+                    self.bounded_bits(*a, depth, visiting)
+                } else if self
+                    .int_k(*a)
+                    .is_some_and(|(bits, k)| bits == 32 && (k as u32) == 0x7FFF_FFFF)
+                {
+                    self.bounded_bits(*b, depth, visiting)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Xor | Bin::Or, a, b) => {
+                if self.int_k(*b).is_some_and(|(bits, k)| bits == 32 && (k as u32) == 0x8000_0000) {
+                    self.bounded_bits(*a, depth, visiting)
+                } else if self
+                    .int_k(*a)
+                    .is_some_and(|(bits, k)| bits == 32 && (k as u32) == 0x8000_0000)
+                {
+                    self.bounded_bits(*b, depth, visiting)
+                } else {
+                    None
                 }
             }
             _ => None,
+        };
+        visiting.pop();
+        res
+    }
+
+    fn legacy_guard_asked(&self, c: V) -> Option<V> {
+        let V::Inst(ci) = c else { return None };
+        let Op::Cmp(pred::OEQ, x, y) = self.insts[ci as usize].op else {
+            return None;
+        };
+        if self.float_k(y) == Some(0.0) {
+            Some(x)
+        } else if self.float_k(x) == Some(0.0) {
+            Some(y)
+        } else {
+            None
         }
+    }
+
+    fn is_fabs_of(&self, v: V, target: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        self.funcs[*f as usize].name == "dx.op.unary.f32"
+            && args.len() == 2
+            && self.int_k(args[0]) == Some((32, 6))
+            && args[1] == target
+    }
+
+    fn matches_legacy_asked(&self, asked: V, a: V, b: V) -> bool {
+        if asked == a || asked == b {
+            return true;
+        }
+        let V::Inst(i) = asked else { return false };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        self.funcs[*f as usize].name == "dx.op.binary.f32"
+            && args.len() == 3
+            && self.int_k(args[0]) == Some((32, 36))
+            && ((self.is_fabs_of(args[1], a) && self.is_fabs_of(args[2], b))
+                || (self.is_fabs_of(args[1], b) && self.is_fabs_of(args[2], a)))
     }
 
     /// Evaluates a constant integer expression (up to 64 bits) during lowering
@@ -1570,6 +1748,53 @@ impl Module {
                             *changed = true;
                             return None;
                         }
+                        if self.is_bool_not(t) == Some(f) {
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                    }
+                } else if ext_fold
+                    && self.types[ty.0 as usize] == TypeDef::Float
+                    && let Some(asked) = self.legacy_guard_asked(c)
+                {
+                    // Post-FOLD legacy_mul guard elimination: `select(asked == 0.0, 0.0, a * b)`
+                    // collapses to `a * b` once operands prove finite/non-zero after FOLD/FACTS.
+                    if self.float_k(t) == Some(0.0)
+                        && let V::Inst(fi) = f
+                        && let Op::Bin(Bin::Mul, a, b) = self.insts[fi as usize].op
+                        && self.matches_legacy_asked(asked, a, b)
+                        && (a == b
+                            || (self.bounded(a, 12).is_some() && self.bounded(b, 12).is_some())
+                            || self.float_k(a).is_some_and(|k| k != 0.0 && k.is_finite())
+                            || self.float_k(b).is_some_and(|k| k != 0.0 && k.is_finite()))
+                    {
+                        return Some(f);
+                    }
+                    // Post-FOLD legacy_fmad guard elimination: `select(asked == 0.0, 0.0 + add_c, fmad(a, b, add_c))`.
+                    if let V::Inst(ti) = t
+                        && let Op::Bin(Bin::Add, z0, z1) = self.insts[ti as usize].op
+                        && let Some(add_c) = if self.float_k(z0) == Some(0.0) {
+                            Some(z1)
+                        } else if self.float_k(z1) == Some(0.0) {
+                            Some(z0)
+                        } else {
+                            None
+                        }
+                        && let V::Inst(fi) = f
+                        && let Op::Call(f_id, args) = &self.insts[fi as usize].op
+                        && self.funcs[*f_id as usize].name == "dx.op.tertiary.f32"
+                        && args.len() == 4
+                        && self.int_k(args[0]) == Some((32, 46))
+                        && args[3] == add_c
+                        && self.matches_legacy_asked(asked, args[1], args[2])
+                        && (args[1] == args[2]
+                            || (self.bounded(args[1], 12).is_some()
+                                && self.bounded(args[2], 12).is_some())
+                            || self.float_k(args[1]).is_some_and(f32::is_normal)
+                            || self.float_k(args[2]).is_some_and(f32::is_normal))
+                    {
+                        return Some(f);
                     }
                 }
                 if inner {
@@ -2944,6 +3169,228 @@ impl Module {
         true
     }
 
+    /// [`EXT_FOLD`]: contracts empty unconditional forward trampoline blocks,
+    /// folds degenerate `CondBr(c, s, s)`, and merges linear single-predecessor
+    /// chains (`P -> B`) while preserving loop headers and critical-edge phi
+    /// trampolines.
+    fn simplify_cfg(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let mut any_changed = false;
+        for _ in 0..8 {
+            let n = self.blocks.len();
+            let tree = self.dominator_tree();
+            let mut rpo = vec![usize::MAX; n];
+            for (idx, &b) in tree.order.iter().enumerate() {
+                rpo[b] = idx;
+            }
+            let mut is_loop_header = vec![false; n];
+            for &b in &tree.order {
+                for &p in &tree.preds[b] {
+                    if rpo[p] != usize::MAX && rpo[p] >= rpo[b] {
+                        is_loop_header[b] = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut round_changed = false;
+
+            // Pass A: fold identical CondBr(c, s, s) -> Br(s) when phi values match.
+            for &b in &tree.order {
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let s = t;
+                let phis_ok = self.blocks[s].phis.iter().all(|&p| {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        return true;
+                    };
+                    let mut first: Option<V> = None;
+                    for &(v, from) in incoming {
+                        if from == b {
+                            match first {
+                                None => first = Some(v),
+                                Some(prev) if prev != v => return false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    true
+                });
+                if !phis_ok {
+                    continue;
+                }
+                self.blocks[b].term = Some(Term::Br(s));
+                for &p in &self.blocks[s].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        incoming.retain(|&(_, from)| {
+                            if from != b {
+                                true
+                            } else if !kept_one {
+                                kept_one = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+                round_changed = true;
+            }
+
+            // Pass B: bypass empty unconditional non-header trampolines `P -> B -> S`.
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] {
+                    continue;
+                }
+                let Some(Term::Br(s)) = self.blocks[b].term else {
+                    continue;
+                };
+                if s == b || !self.blocks[b].phis.is_empty() || !self.blocks[b].body.is_empty() {
+                    continue;
+                }
+                let preds = tree.preds[b].clone();
+                let s_has_phis = !self.blocks[s].phis.is_empty();
+                for p in preds {
+                    if p == b || rpo[p] == usize::MAX {
+                        continue;
+                    }
+                    let Some(p_term) = self.blocks[p].term else {
+                        continue;
+                    };
+                    if matches!(p_term, Term::CondBr(_, t, f) if t == b && f == b) {
+                        continue;
+                    }
+                    let already_pred = successors(Some(p_term)).contains(&s);
+                    // Do not undo critical-edge splitting into multi-predecessor joins or
+                    // loop headers when `p` stays a `CondBr` (collapsing `CondBr -> Br(s)`
+                    // when `already_pred` is true is still safe).
+                    if matches!(p_term, Term::CondBr(_, t, f) if t != s && f != s)
+                        && (tree.preds[s].len() >= 2 || is_loop_header[s])
+                    {
+                        continue;
+                    }
+                    if s_has_phis && already_pred {
+                        let compatible = self.blocks[s].phis.iter().all(|&phi| {
+                            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                                return true;
+                            };
+                            let vb = incoming.iter().find(|&&(_, from)| from == b).map(|&(v, _)| v);
+                            let vp = incoming.iter().find(|&&(_, from)| from == p).map(|&(v, _)| v);
+                            vb.is_some() && vb == vp
+                        });
+                        if !compatible {
+                            continue;
+                        }
+                    }
+                    let new_term = match p_term {
+                        Term::Br(x) if x == b => Term::Br(s),
+                        Term::CondBr(c, t, f) if t == b => {
+                            if f == s {
+                                Term::Br(s)
+                            } else {
+                                Term::CondBr(c, s, f)
+                            }
+                        }
+                        Term::CondBr(c, t, f) if f == b => {
+                            if t == s {
+                                Term::Br(s)
+                            } else {
+                                Term::CondBr(c, t, s)
+                            }
+                        }
+                        _ => continue,
+                    };
+                    self.blocks[p].term = Some(new_term);
+                    if s_has_phis && !already_pred {
+                        for &phi in &self.blocks[s].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[phi as usize].op
+                                && let Some(&(v, _)) = incoming.iter().find(|&&(_, from)| from == b)
+                            {
+                                incoming.push((v, p));
+                            }
+                        }
+                    }
+                    round_changed = true;
+                }
+            }
+
+            if round_changed {
+                let reached = self.reached();
+                let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+                for (b, blk) in blocks.iter_mut().enumerate() {
+                    if reached[b] {
+                        for &p in &blk.phis {
+                            if let Op::Phi(incoming) = &mut insts[p as usize].op {
+                                incoming.retain(|&(_, from)| reached[from]);
+                            }
+                        }
+                    } else {
+                        blk.body.clear();
+                        blk.phis.clear();
+                        blk.term = None;
+                    }
+                }
+                any_changed = true;
+                continue;
+            }
+
+            // Pass C: merge linear single-predecessor chain `P -> B` (`P.term == Br(B)`).
+            let mut touched = vec![false; n];
+            for &b in &tree.order {
+                if b == 0 || is_loop_header[b] || touched[b] || !self.blocks[b].phis.is_empty() {
+                    continue;
+                }
+                if tree.preds[b].len() != 1 {
+                    continue;
+                }
+                let p = tree.preds[b][0];
+                if p == b
+                    || touched[p]
+                    || !matches!(self.blocks[p].term, Some(Term::Br(t)) if t == b)
+                {
+                    continue;
+                }
+                let Some(b_term) = self.blocks[b].term else {
+                    continue;
+                };
+                let mut b_body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[p].body.append(&mut b_body);
+                self.blocks[p].term = Some(b_term);
+                self.blocks[b].term = None;
+                let succs = successors(Some(b_term));
+                for (idx, &s) in succs.iter().enumerate() {
+                    if succs[..idx].contains(&s) {
+                        continue;
+                    }
+                    for &phi in &self.blocks[s].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == b {
+                                    *from = p;
+                                }
+                            }
+                        }
+                    }
+                }
+                touched[p] = true;
+                touched[b] = true;
+                round_changed = true;
+            }
+            if !round_changed {
+                break;
+            }
+            any_changed = true;
+        }
+        any_changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -3587,7 +4034,7 @@ mod tests {
         let q = m.phi(join, i32t);
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
-        m.optimise(ALL);
+        m.optimise(DEAD | FOLD | REUSE | FACTS | LOADS);
         assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
         assert_eq!(stores(&m, meet), [[x, x]]);
         assert!(m.blocks[meet].phis.is_empty());
@@ -3596,7 +4043,16 @@ mod tests {
             panic!()
         };
         assert_eq!(incoming, &vec![(x, meet), (y, other)]);
-        let _ = b;
+        // With `EXT_FOLD` (`simplify_cfg`), empty `then` and `deep` trampolines into
+        // single-predecessor `meet` are bypassed so `entry` branches straight to `meet`,
+        // while `other` (critical edge into 2-pred `join`) is preserved.
+        m.optimise(ALL);
+        assert!(matches!(m.blocks[b].term, Some(Term::CondBr(_, t, f)) if t == meet && f == other));
+        assert_eq!(stores(&m, meet), [[x, x]]);
+        let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
+            panic!()
+        };
+        assert_eq!(incoming, &vec![(x, meet), (y, other)]);
         m.write();
     }
 
@@ -5033,6 +5489,147 @@ mod tests {
             fdivs,
             vec![0, super::super::FMF_ARCP],
             "strict fdiv and arcp fdiv must not merge, while duplicate arcp fdivs must CSE"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn bounded_tracks_i32_bitcast_phi_select_sign_bits_and_rejects_cycles() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let cond = k.m.cmp(k.b, pred::NE, raw, k0);
+        let then_b = k.m.new_block();
+        let else_b = k.m.new_block();
+        let join_b = k.m.new_block();
+        let loop_b = k.m.new_block();
+        let exit_b = k.m.new_block();
+
+        k.m.terminate(k.b, Term::CondBr(cond, then_b, else_b));
+        // then: sitofp -> bitcast i32 -> clear sign bit (& 0x7fffffff)
+        let f_then = k.m.cast(then_b, Cast::SiToFp, raw, f32t);
+        let b_then = k.m.cast(then_b, Cast::Bitcast, f_then, i32t);
+        let mask_abs = k.m.i32(0x7FFF_FFFF);
+        let abs_then = k.m.bin(then_b, Bin::And, b_then, mask_abs);
+        k.m.terminate(then_b, Term::Br(join_b));
+
+        // else: select between finite f32 bits and negated finite bits (^ 0x80000000)
+        let f_one_bits = k.m.i32(1.0f32.to_bits());
+        let mask_neg = k.m.i32(0x8000_0000);
+        let neg_one = k.m.bin(else_b, Bin::Xor, f_one_bits, mask_neg);
+        let sel_else = k.m.select(else_b, cond, f_one_bits, neg_one);
+        k.m.terminate(else_b, Term::Br(join_b));
+
+        // join: acyclic i32 phi -> bitcast float (MUST be bounded!)
+        let phi_i = k.m.phi(join_b, i32t);
+        k.m.set_phi(phi_i, vec![(abs_then, then_b), (sel_else, else_b)]);
+        let f_join = k.m.cast(join_b, Cast::Bitcast, phi_i, f32t);
+        // NaN bits in i32 select (MUST NOT be bounded!)
+        let nan_bits = k.m.i32(f32::NAN.to_bits());
+        let sel_nan = k.m.select(join_b, cond, f_one_bits, nan_bits);
+        let f_nan = k.m.cast(join_b, Cast::Bitcast, sel_nan, f32t);
+        k.m.terminate(join_b, Term::Br(loop_b));
+
+        // loop: cyclic i32 phi -> bitcast float -> add 1.0 -> bitcast i32 (MUST NOT be bounded!)
+        let loop_phi = k.m.phi(loop_b, i32t);
+        let loop_f = k.m.cast(loop_b, Cast::Bitcast, loop_phi, f32t);
+        let one_f = k.m.f32(1.0f32.to_bits());
+        let next_f = k.m.bin(loop_b, Bin::Add, loop_f, one_f);
+        let next_i = k.m.cast(loop_b, Cast::Bitcast, next_f, i32t);
+        k.m.set_phi(loop_phi, vec![(phi_i, join_b), (next_i, loop_b)]);
+        k.m.terminate(loop_b, Term::CondBr(cond, loop_b, exit_b));
+        k.m.terminate(exit_b, Term::Ret);
+
+        assert!(k.m.bounded(f_join, 12).is_some(), "acyclic i32 phi + select + sign-bit ops must be bounded");
+        assert!(k.m.bounded(f_nan, 12).is_none(), "NaN bit pattern must NOT be bounded");
+        assert!(k.m.bounded(loop_f, 12).is_none(), "cyclic loop-carried phi must NOT be bounded");
+    }
+
+    #[test]
+    fn post_fold_strips_legacy_mul_and_fmad_guards_when_bounded() {
+        let mut k = kit();
+        let (i32t, f32t) = (k.m.int(32), k.m.float());
+        let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        k.m.ptr(unary_ty);
+        let unary_f = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let binary_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        k.m.ptr(binary_ty);
+        let binary_f = k.m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+        let tert_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        k.m.ptr(tert_ty);
+        let tert_f = k.m.function("dx.op.tertiary.f32", tert_ty, Some(Attr::ReadNone), false);
+
+        let (k0, k1, op_abs, op_min, op_fmad) = (k.m.i32(0), k.m.i32(1), k.m.i32(6), k.m.i32(36), k.m.i32(46));
+        let zero_f = k.m.f32(0);
+        let raw_a = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let raw_b = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let a = k.m.cast(k.b, Cast::SiToFp, raw_a, f32t);
+        let b = k.m.cast(k.b, Cast::SiToFp, raw_b, f32t);
+        let c = k.m.cast(k.b, Cast::Bitcast, raw_a, f32t);
+
+        // Guarded legacy_mul(a, b) with both finite -> collapses to plain Mul(a, b)
+        let prod = k.m.bin(k.b, Bin::Mul, a, b);
+        let abs_a = k.m.call(k.b, unary_f, vec![op_abs, a]);
+        let abs_b = k.m.call(k.b, unary_f, vec![op_abs, b]);
+        let mn = k.m.call(k.b, binary_f, vec![op_min, abs_a, abs_b]);
+        let z_mul = k.m.cmp(k.b, pred::OEQ, mn, zero_f);
+        let guarded_mul = k.m.select(k.b, z_mul, zero_f, prod);
+
+        // Guarded legacy_fmad(a, b, c) with both finite -> collapses to plain FMad(a, b, c)
+        let fused = k.m.call(k.b, tert_f, vec![op_fmad, a, b, c]);
+        let add_c = k.m.bin(k.b, Bin::Add, zero_f, c);
+        let guarded_fmad = k.m.select(k.b, z_mul, add_c, fused);
+
+        let out_m = k.m.cast(k.b, Cast::Bitcast, guarded_mul, i32t);
+        let out_f = k.m.cast(k.b, Cast::Bitcast, guarded_fmad, i32t);
+        k.m.call(k.b, k.writes, vec![out_m, out_f]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(FOLD | EXT_FOLD | DEAD);
+        assert!(
+            !k.m.blocks[k.b].body.iter().any(|&id| matches!(k.m.insts[id as usize].op, Op::Select(..))),
+            "both bounded legacy_mul and legacy_fmad guards must be eliminated"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_contracts_empty_trampolines_and_merges_linear_chains() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let raw = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let cond = k.m.cmp(k.b, pred::NE, raw, k0);
+
+        let t1 = k.m.new_block();
+        let t2 = k.m.new_block();
+        let f1 = k.m.new_block();
+        let join = k.m.new_block();
+        let tail = k.m.new_block();
+
+        // entry -> CondBr(t1, f1); t1 -> t2 -> join (empty chain); f1 -> join (empty); join -> tail
+        k.m.terminate(k.b, Term::CondBr(cond, t1, f1));
+        k.m.terminate(t1, Term::Br(t2));
+        k.m.terminate(t2, Term::Br(join));
+        k.m.terminate(f1, Term::Br(join));
+
+        // Phi at join distinguishes t2 vs f1: one critical-edge trampoline must stay if needed,
+        // while t1->t2 collapses to a single hop and join->tail merges cleanly!
+        let p = k.m.phi(join, i32t);
+        k.m.set_phi(p, vec![(k1, t2), (k2, f1)]);
+        k.m.terminate(join, Term::Br(tail));
+        k.m.call(tail, k.writes, vec![p, raw]);
+        k.m.terminate(tail, Term::Ret);
+
+        k.m.optimise(FOLD | EXT_FOLD | DEAD);
+        let reached = k.m.reached();
+        let live_blocks = reached.iter().filter(|&&r| r).count();
+        // t1->t2 collapsed to a single critical-edge hop, critical edges into 2-pred `join`
+        // are preserved, and `tail` merged cleanly into `join` (6 -> 4 live blocks).
+        assert_eq!(
+            live_blocks, 4,
+            "expected 4 live blocks after trampoline contraction & linear merge, got {live_blocks}"
         );
         k.m.write();
     }

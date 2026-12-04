@@ -142,6 +142,9 @@ pub(crate) struct Lowered {
     /// Whether the module created the `@bvh_va_cache` private global.
     #[cfg(test)]
     pub has_bvh_va_cache: bool,
+    /// Whether the module created the `@fault_page` private global.
+    #[cfg(test)]
+    pub has_fault_slot: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -392,6 +395,9 @@ struct Lower<'a> {
     has_memory_writes: bool,
     /// Whether this program executes any `image_bvh*_intersect_ray` instruction.
     has_bvh: bool,
+    /// Early-exit block for out-of-bounds lanes when `counted` splits the entry
+    /// block; these lanes skip `self.s.entry` and must keep `Term::Ret`.
+    counted_done: Option<usize>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -2059,6 +2065,7 @@ impl<'a> Lower<'a> {
             mem_cache_block: usize::MAX,
             has_memory_writes,
             has_bvh,
+            counted_done: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2820,6 +2827,7 @@ impl<'a> Lower<'a> {
                 let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(original, Term::CondBr(runs, body, done));
                 self.s.m.terminate(done, Term::Ret);
+                self.counted_done = Some(done);
                 self.s.entry = body;
             }
         }
@@ -2941,6 +2949,7 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let loop_counters = self.counters.len() as u32;
         self.fill_phis()?;
+        self.flush_deferred_faults();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3003,6 +3012,8 @@ impl<'a> Lower<'a> {
             udiv_emitted: self.s.m.count_bin(Bin::UDiv),
             #[cfg(test)]
             has_bvh_va_cache: self.s.has_bvh_va_cache(),
+            #[cfg(test)]
+            has_fault_slot: self.s.fault_slot_if_any().is_some(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3761,7 +3772,7 @@ impl<'a> Lower<'a> {
     /// is the null view. With `uniform`, the address is wave-uniform (SGPRs) so the
     /// heap handle omits `NonUniformResourceIndex`.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         self.sync_mem_cache_block(c);
         let base_lo = self.s.m.page_base(lo, 8);
@@ -3818,36 +3829,15 @@ impl<'a> Lower<'a> {
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
         let copy = self.s.m.bin(c, Bin::And, number, mask);
-        // A page without a copy: its number, at a place by the number. In a
-        // branch: the notes lie in the PC's memory, and a store there with
-        // every node of every ray would be most of what a trace does.
+        // A page without a copy: record its number into the per-lane deferred
+        // `fault_page` slot (branchless, no UAV barrier inside hot loops) and
+        // flush once at shader exit.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        debug_assert!(MEMORY_FAULTS.is_power_of_two());
-        let mask_faults = k(self, MEMORY_FAULTS - 1);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(missing));
-        let c = self.cur;
-        let idx = self.s.m.bin(c, Bin::And, page, mask_faults);
-        let is_zero = self.s.m.cmp(c, pred::EQ, idx, zero);
-        let one = k(self, 1);
-        let idx = self.s.m.select(c, is_zero, one, idx);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, idx, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
-        self.end_guarded(noting, &[]);
+        self.record_memory_fault(missing, page);
         let c = self.cur;
         let page_there = self.s.m.cmp(c, pred::NE, copy, zero);
         self.page_there = Some(page_there);
@@ -3892,6 +3882,75 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// Records an unmapped non-zero guest page number into the per-lane
+    /// private `fault_page` slot without emitting branches or `rawBufferStore`
+    /// UAV barriers inside hot loops. Flushed once at shader exit by
+    /// [`Self::flush_deferred_faults`].
+    pub(super) fn record_memory_fault(&mut self, missing: V, page: V) {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let nonzero = self.s.m.cmp(c, pred::NE, page, zero);
+        let record = self.s.m.bin(c, Bin::And, missing, nonzero);
+        let g = self.s.fault_slot();
+        let ptr = self.s.m.element(c, g, zero);
+        let prev = self.s.m.load(c, ptr);
+        let next = self.s.m.select(c, record, page, prev);
+        self.s.m.store(c, ptr, next);
+    }
+
+    /// Redirects shader exits (other than `counted_done`, which skipped
+    /// `self.s.entry`) through one epilogue block that flushes a non-zero
+    /// per-lane `fault_page` to `SLOT_FAULTS`.
+    fn flush_deferred_faults(&mut self) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let Some(fault_slot) = self.s.fault_slot_if_any() else {
+            return;
+        };
+        let ret_blocks: Vec<usize> = (0..self.s.m.block_count())
+            .filter(|&b| {
+                Some(b) != self.counted_done && matches!(self.s.m.block_term(b), Some(Term::Ret))
+            })
+            .collect();
+        if ret_blocks.is_empty() {
+            return;
+        }
+        let epilogue = self.s.m.new_block();
+        for b in ret_blocks {
+            self.s.m.terminate(b, Term::Br(epilogue));
+        }
+        self.cur = epilogue;
+        let zero = self.s.m.i32(0);
+        let ptr = self.s.m.element(epilogue, fault_slot, zero);
+        let page = self.s.m.load(epilogue, ptr);
+        let has_fault = self.s.m.cmp(epilogue, pred::NE, page, zero);
+        debug_assert!(MEMORY_FAULTS.is_power_of_two());
+        let mask_faults = self.s.m.i32(MEMORY_FAULTS - 1);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let noting = self.begin_guarded(Some(has_fault));
+        let c = self.cur;
+        let idx = self.s.m.bin(c, Bin::And, page, mask_faults);
+        let is_zero = self.s.m.cmp(c, pred::EQ, idx, zero);
+        let one = self.s.m.i32(1);
+        let idx = self.s.m.select(c, is_zero, one, idx);
+        let k2 = self.s.m.i32(2);
+        let place = self.s.m.bin(c, Bin::Shl, idx, k2);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
+        self.end_guarded(noting, &[]);
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Ret);
     }
 
     /// The title address in the root view `src` is built around, in a program

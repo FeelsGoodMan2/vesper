@@ -565,6 +565,12 @@ impl Module {
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+    pub fn block_term(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
+    }
 
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
