@@ -1298,6 +1298,27 @@ pub(crate) fn evict_unmapped_buffers(ranges: &[(u64, u64)]) -> usize {
     total
 }
 
+/// Sweeps currently-free dynamic descriptor slots across all shader-visible
+/// view heaps, nulling their descriptors and retiring strong `HostHeap::kept`
+/// COM references off the critical relay/render threads.
+#[cfg(windows)]
+pub(crate) fn unpin_free_dynamic_slots() -> usize {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(entry.ptr as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            total += host.unpin_free_dynamic_slots();
+        }
+    }
+    total
+}
+
 /// Makes dynamic slot `index` of the host heap behind the title heap with
 /// unique id `id`, if that heap still exists, the constant buffer view of
 /// `size` bytes of `buffer` at `gpu`.
@@ -1818,6 +1839,17 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// record, or all of them with `VESPER_VIEW_INLINE=0`), the shapes of
 /// placed views kept, and the views named whole in their records since the
 /// start: constant buffer views, views of placed memory.
+#[cfg(windows)]
+pub(crate) fn kept_line() {
+    if let Some((title_slots, title_unique, dyn_slots, dyn_unique, dyn_cleared)) =
+        with_view_heap(|h| h.kept_breakdown())
+    {
+        tracing::info!(
+            "descriptor_kept: title_slots={title_slots} (unique={title_unique}) dyn_slots={dyn_slots} (unique={dyn_unique}) dyn_cleared_total={dyn_cleared}"
+        );
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn views_line() {
     use std::sync::atomic::Ordering::Relaxed;

@@ -107,11 +107,81 @@ impl DynamicBits {
         }
         freed
     }
+
+    /// Temporarily marks free slots in `[start, end)` that satisfy `pred(index)`
+    /// as taken, returning coalesced contiguous `(first, len)` runs and the total
+    /// count claimed. Callers must later pass every returned run to `clear_taken`.
+    pub(crate) fn claim_free_runs_in(
+        &mut self,
+        start: usize,
+        end: usize,
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> (Vec<(usize, usize)>, u32) {
+        let end = end.min(self.len);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut claimed = 0u32;
+        let mut at = start;
+        while at < end {
+            let w = at / 64;
+            let b = at % 64;
+            let bits = (end - at).min(64 - b);
+            let range_mask = if bits == 64 { !0u64 } else { ((1u64 << bits) - 1) << b };
+            let mut free = !self.words[w] & range_mask;
+            let mut set_mask = 0u64;
+            while free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                free &= free - 1;
+                let idx = w * 64 + bit;
+                if pred(idx) {
+                    set_mask |= 1u64 << bit;
+                    claimed += 1;
+                    if let Some(last) = runs.last_mut()
+                        && last.0 + last.1 == idx
+                    {
+                        last.1 += 1;
+                    } else {
+                        runs.push((idx, 1));
+                    }
+                }
+            }
+            if set_mask != 0 {
+                self.words[w] |= set_mask;
+            }
+            at += bits;
+        }
+        (runs, claimed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_free_runs_skips_taken_and_coalesces_across_words() {
+        let mut bits = DynamicBits::new(140);
+        // Mark [0..60) and [70..80) taken; free slots include 60..70 (crosses word 0->1).
+        bits.set_taken(0, 60);
+        bits.set_taken(70, 10);
+        let (runs, claimed) = bits.claim_free_runs_in(0, 140, |i| (58..72).contains(&i) || i == 100);
+        assert_eq!(claimed, 11);
+        assert_eq!(runs, vec![(60, 10), (100, 1)]);
+        // Claimed bits must now read as taken so concurrent allocators cannot grab them.
+        for i in 60..70 {
+            assert_eq!(bits.get(i), Some(true));
+        }
+        assert_eq!(bits.get(100), Some(true));
+        // Clearing returned runs releases only the claimed bits; originally taken bits stay taken.
+        let mut freed = 0;
+        for (first, n) in runs {
+            freed += bits.clear_taken(first, n);
+        }
+        assert_eq!(freed, 11);
+        assert_eq!(bits.get(59), Some(true));
+        assert_eq!(bits.get(60), Some(false));
+        assert_eq!(bits.get(70), Some(true));
+        assert_eq!(bits.get(100), Some(false));
+    }
 
     #[test]
     fn dynamic_bits_allocates_wraps_and_clears_across_word_boundaries() {

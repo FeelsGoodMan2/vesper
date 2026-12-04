@@ -4125,10 +4125,30 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Whether a shadow in `LOOSE` or `EXACT` is eligible for idle eviction while
+/// its title virtual address is still mapped (`!unmapped`).
+///
+/// Any shadow that has received GPU writes (`gpu_only_skip`, `ever_gpu_written`,
+/// or `written`) must NEVER be evicted while mapped: under `GPU_ONLY_COPYBACK`,
+/// GPU writes are intentionally skipped from CPU copyback, so discarding the
+/// buffer and re-creating it from CPU title memory permanently destroys live
+/// GPU-computed state (e.g., lighting/radiance caches). Once the title unmaps
+/// the backing VA (`unmapped == true`), the fast unmapped path may reclaim it.
+#[inline]
+fn mapped_idle_evictable(gpu_only_skip: bool, ever_gpu_written: bool, written: bool) -> bool {
+    !gpu_only_skip && !ever_gpu_written && !written
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    const MIN_MAPPED_IDLE_MS: u64 = 5_000;
+    const CRITICAL_AVAIL_BYTES: u64 = 1 << 30;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let avail = crate::host::available_physical_ram();
+    let mut idle_ms = crate::host::ram_idle_ms(avail);
+    if avail.is_none_or(|a| a >= CRITICAL_AVAIL_BYTES) {
+        idle_ms = idle_ms.max(MIN_MAPPED_IDLE_MS);
+    }
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
@@ -4164,12 +4184,18 @@ pub(crate) fn let_go_idle() {
                 let used = s.used.load(Ordering::Relaxed);
                 let id = Arc::as_ptr(s) as usize;
                 let unreferenced = Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
-                if unreferenced
-                    && s.unmapped.load(Ordering::Relaxed)
-                    && crate::host::long_ago(used, 500, 2)
-                {
+                let unmapped = s.unmapped.load(Ordering::Relaxed);
+                let evictable_mapped = mapped_idle_evictable(
+                    s.gpu_only_skip.load(Ordering::Acquire),
+                    s.ever_gpu_written.load(Ordering::Acquire),
+                    s.written.load(Ordering::Acquire),
+                );
+                if unreferenced && unmapped && crate::host::long_ago(used, 500, 2) {
                     fast_keys.push(key);
-                } else if unreferenced && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                } else if unreferenced
+                    && evictable_mapped
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                {
                     eligible.push((used, key, id, s.len));
                 } else if s.place.is_none() && pinned_seen.insert(id) {
                     pinned_bytes = pinned_bytes.saturating_add(s.len);
@@ -4217,10 +4243,16 @@ pub(crate) fn let_go_idle() {
             let mut drop_keys = Vec::new();
             for (&key, (s, _)) in map.iter() {
                 let used = s.used.load(Ordering::Relaxed);
+                let unmapped = s.unmapped.load(Ordering::Relaxed);
+                let evictable_mapped = mapped_idle_evictable(
+                    s.gpu_only_skip.load(Ordering::Acquire),
+                    s.ever_gpu_written.load(Ordering::Acquire),
+                    s.written.load(Ordering::Acquire),
+                );
                 if Arc::strong_count(s) == 1
                     && crate::host::references(&s.buffer) == 1
-                    && (crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                        || (s.unmapped.load(Ordering::Relaxed) && crate::host::long_ago(used, 500, 2)))
+                    && ((unmapped && crate::host::long_ago(used, 500, 2))
+                        || (evictable_mapped && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)))
                 {
                     drop_keys.push(key);
                 }
@@ -8385,9 +8417,18 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, bar_line, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, bar_line, cover, default_card_limits_mb, grid, holder, longest_tail, mapped_idle_evictable,
+        resolve_card_limits, tail_of, window_of, window_victims,
     };
+
+    #[test]
+    fn mapped_idle_eviction_never_drops_gpu_written_shadows() {
+        assert!(mapped_idle_evictable(false, false, false));
+        assert!(!mapped_idle_evictable(true, false, false));
+        assert!(!mapped_idle_evictable(false, true, false));
+        assert!(!mapped_idle_evictable(false, false, true));
+        assert!(!mapped_idle_evictable(true, true, true));
+    }
 
     #[test]
     fn windows_go_to_the_card_below_eighty_percent_unless_set() {

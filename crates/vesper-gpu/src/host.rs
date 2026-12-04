@@ -720,6 +720,7 @@ fn sweep_now() {
     crate::pipeline::trim_library();
     let unmapped = crate::watch::take_unmapped_ranges();
     crate::descriptor::evict_unmapped_buffers(&unmapped);
+    crate::descriptor::unpin_free_dynamic_slots();
     if !unmapped.is_empty() {
         crate::shadow::evict_unmapped(&unmapped);
         crate::resource::evict_unmapped(&unmapped);
@@ -861,6 +862,17 @@ fn bury(finished: u64) {
         };
         let objects: Vec<Retired> = done.into_iter().map(|(_, r)| r).collect();
         reaper::bury_objects(sender, objects);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn drain_retired_for_test() {
+    for part in &RETIRED {
+        let done: Vec<(u64, Retired)> = {
+            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+            retired.drain(..).collect()
+        };
+        drop(done);
     }
 }
 
@@ -12057,6 +12069,7 @@ impl Meter {
                     }
                     log_shared_mem_breakdown();
                     crate::descriptor::views_line();
+                    crate::descriptor::kept_line();
                 }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
