@@ -36,10 +36,10 @@ body:
       label: Run Mode & Preset (Native Series X HW RT)
       options:
         - Benchmark - 1440p Native · HW RT
-        - Benchmark - 4K Native · HW RT
+        - Benchmark - 4K (FSR Quality) · HW RT
         - Benchmark - 1080p Native · HW RT
         - Open-World Driving (Play) - 1440p Native · HW RT
-        - Open-World Driving (Play) - 4K Native · HW RT
+        - Open-World Driving (Play) - 4K (FSR Quality) · HW RT
         - Open-World Driving (Play) - 1080p Native · HW RT
     validations:
       required: true
@@ -47,7 +47,7 @@ body:
     id: build
     attributes:
       label: Vesper Release / Commit Tag
-      placeholder: "v0.9.2"
+      placeholder: "v0.9.3"
     validations:
       required: true
   - type: textarea

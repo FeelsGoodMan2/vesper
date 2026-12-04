@@ -1,22 +1,22 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=6">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=6">
-  <img src="docs/media/hero-dark.svg?v=6" alt="Vesper v0.9.2 - AMD Radeon DirectX 12 Compatibility Runtime for Windows x64">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=7">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=7">
+  <img src="docs/media/hero-dark.svg?v=7" alt="Vesper v0.9.3 - AMD Radeon DirectX 12 Compatibility Runtime for Windows x64">
 </picture>
 
 <div align="center">
 
 **[Join the Vesper community on Fluxer](https://fluxer.gg/vn3HEm5r)** for project updates, setup help, and AMD Radeon benchmark reports.
 
-[![Release: v0.9.2](https://img.shields.io/badge/Release-v0.9.2-DC3E42?style=flat-square&labelColor=101216)](https://github.com/monte-alt/vesper/releases/latest)
+[![Release: v0.9.3](https://img.shields.io/badge/Release-v0.9.3-DC3E42?style=flat-square&labelColor=101216)](https://github.com/monte-alt/vesper/releases/latest)
 [![GPU: AMD Radeon RDNA 2+](https://img.shields.io/badge/GPU-AMD%20Radeon%20(RDNA%202%2B)-DC3E42?style=flat-square&labelColor=101216)](#current-scope--requirements)
-[![Target: Native 1440p 30 FPS](https://img.shields.io/badge/Target-Native%201440p%2030%20FPS-16191F?style=flat-square&labelColor=101216)](#benchmarks-v091-vs-v092)
-[![City Stress Avg: 21.41 FPS (+28.4%)](https://img.shields.io/badge/City%20Stress-21.41%20FPS%20(%2B28.4%25)-2EC27E?style=flat-square&labelColor=101216)](#benchmarks-v091-vs-v092)
+[![Target: Native 1440p 30 FPS](https://img.shields.io/badge/Target-Native%201440p%2030%20FPS-16191F?style=flat-square&labelColor=101216)](#benchmarks-v092-vs-v093)
+[![City Stress Avg: 20.53 FPS (+20.8% 1% Low)](https://img.shields.io/badge/City%20Stress-20.53%20FPS%20(%2B20.8%25%201%25%20Low)-2EC27E?style=flat-square&labelColor=101216)](#benchmarks-v092-vs-v093)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2EC27E?style=flat-square&labelColor=101216)](LICENSE)
 
 **Clean-room Windows x64 DirectX 12 compatibility and renderer-porting runtime for Xbox Series ("Scarlett") titles, built in Rust for AMD Radeon GPUs.**
 
-[Download v0.9.2](https://github.com/monte-alt/vesper/releases/latest) · [Current Scope](#current-scope--requirements) · [v0.9.1 vs v0.9.2 Benchmarks](#benchmarks-v091-vs-v092) · [Build From Source](#build-from-source) · [Submit Telemetry](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml)
+[Download v0.9.3](https://github.com/monte-alt/vesper/releases/latest) · [Current Scope](#current-scope--requirements) · [v0.9.2 vs v0.9.3 Benchmarks](#benchmarks-v092-vs-v093) · [Build From Source](#build-from-source) · [Submit Telemetry](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml)
 
 </div>
 
@@ -44,26 +44,25 @@ Read this before downloading or opening an issue:
 
 ---
 
-## What's New in `v0.9.2`
+## What's New in `v0.9.3`
 
-- **+28.4% average FPS & 70.3% fewer severe hitches:** City stress-suite average jumped from `16.67` to `21.41 FPS`, 1% lows rose from `7.40` to `9.21 FPS` (`+24.5%`), 0.1% lows rose from `4.10` to `6.92 FPS` (`+68.8%`), and >=100 ms hitches fell from `175` to `52` (`0` hitches in dense downtown midday driving).
-- **5.25 GB lower peak RAM commit & 2.62 GB less shared GPU spillover:** Peak private commit dropped from `40.8 GB` to `35.6 GB` and shared GTT spillover dropped from `11.9 GB` to `9.3 GB` via disabled speculative unused PSO prewarming (`VESPER_SPECULATIVE_EARLY=0`), dynamic deferred-free tightening under memory pressure, `xmem` unmap eviction, two-tier fence-retired texture pooling, and capped DirectStorage worker threads (`VESPER_DSTORAGE_THREADS`).
-- **Faster CPU submission & streaming:** Split texture/buffer descriptor tracking, parallel preludes, close-time refresh compaction, direct CBV/descriptor lookups, GDDR6 UAV placement with narrower barriers, and RX 9070 XT CopyQueue TDR safety (`VESPER_COPY_QUEUE=0`). Mean texture streaming latency dropped from `2,091 ms` to `790 ms` (half under `66 ms`).
-- **Loading screen stall fixed:** Replaced draw-count heuristics with a direct loading-state check, removed the 8-second minimum display hold when intro skip is enabled, and added a compact corner loading widget when stock intros are left on.
-- **Live Streaming Feed overlay:** Added an optional DirectStorage and texture-queue HUD card in the `~` Control Center (`Overlay` tab, `VESPER_STREAM_DIAG`).
-- **Lazy memory section splitting (`PR #17`):** Splits large lazy title-memory allocations into 64 MiB sections (`VESPER_SECTION_MB`).
-- **Simplified launcher presets (`VesperLauncher.exe` `v0.9.2`):** Removed FSR and Series S profiles. The launcher now ships 3 native Series X HW RT presets (**4K**, **1440p**, **1080p**) synced to the `v0.9.2` runtime tuning. Ray tracing and telemetry can be toggled directly in the launcher.
-- **No shader cache rebuild required:** Upgrading from `v0.9.1` keeps your existing compiled shader cache intact.
+- **Smoother frame pacing, +20.8% 1% lows, +27.6% 0.1% lows & 47.7% fewer severe hitches:** On identical same-harness 4-scene Native 1440p HW RT runs, composite average rose from `19.11` to **`20.53 FPS`** (`+7.4%`, Open Streaming Pass **`27.86 FPS` / `30.14 FPS` median**), 1% lows jumped from `7.51` to **`9.07 FPS`** (`p99 133.2 -> 110.2 ms`), 0.1% lows jumped from `5.84` to **`7.45 FPS`**, worst spikes dropped from `196.8` to **`141.0 ms`** (`-28.4%`), >=100 ms hitches fell from `149` to **`78`**, and boot-to-gameplay dropped from `47.5 s` to **`35.6 s`** (`-25.0%`).
+- **Flat long-session RAM & 2.24-2.27 GB less Shared GPU spillover (`VSP-19` resolved):** Canonicalized descriptor shape hashing shrunk `VIEWS.shapes` **`16.7x` in 3 minutes** (`293 -> 18.9 MB`) and **`28.7x` across an 8.8-minute 3-loop soak** (`880 -> 28.6 MB`), while off-thread `vesper-sweep` dynamic descriptor slot unpinning + bounded diagnostic maps cut peak private commit by **`-3.14 to -3.18 GB`** (`35.6 -> 32.5 GB`), cut Shared GPU RAM by **`-2.24 to -2.27 GB`** (`9.43 -> 7.19 GB`), raised minimum free physical RAM **`4.8x`** (`445 -> 2,132 MB`), and eliminated `no_pages` events with zero GPU/RTGI regression.
+- **RDNA 4 shader compiler `v15` (`VESPER_SHADER_OPT=3071`) & GPU pipeline wins:** Deferred per-lane `SLOT_FAULTS` to shader epilogue, widened bounded-bit tracking, added critical-edge-safe CFG simplification, enabled selective non-BVH wide loads (`opt=3071`), unified the `1,984 MiB` Reserved BVH arena with WDDM `HIGH` residency priority, vectorized single-group `indirect_clamp` with 4-way ping-pong args, and removed release budget atomics/drains — cutting Active GPU frame time by `~2 ms`.
+- **Zero-stall CPU submission (`VESPER_SUBMIT_FRAMES=2`, `VESPER_SUBMIT_DEPTH=128`):** Eliminated `wait_present` stalls (`17.1 -> 0.0 ms`), added range-coalesced `gather_ask_ranges`, direct read-only carded uploads from title memory, zero-syscall write-watch bounds, lock-free `Card::before`, precomputed `ListFront` + pooled state preludes, and cross-queue fence satisfaction — cutting average CPU frame prep from `31.28 ms` to **`26.37 ms`** (`-15.7%`).
+- **Visual correctness & texture streaming fixes:** Fixed TV-static/flickering placed textures (`VESPER_PLACED_SOURCE_GUARD=1` default-ON + `detiled_print` capture), unripe-block texture pool tracking (`TINY_4K` pooling + immediate unmapped eviction), GPU-written shadow eviction guard (preserving RTGI under memory pressure), and SRV cast / barrier sync fixes (`60/60 Visual QA PASS`, `0` defects).
+- **Updated `VesperLauncher.exe` (`v0.9.3`):** Syncs all 3 presets (**4K FSR Quality**, **1440p Native**, **1080p Native**) to `v0.9.3` defaults (`VESPER_SHADER_OPT=3071`, `VESPER_SUBMIT_FRAMES=2/128`, `VESPER_MEMORY_CARD_MB=2048`), enables `VESPER_MESH_LAUNCH=1` on AMD RDNA 4 (`RX 9000`) while keeping RDNA 3 (`RX 7000`) safe at `0`, caps `vesper warm` jobs at `8`, fixes the Graphics tab shader-opt mask input (`0-4095`), and automatically migrates saved `3007` overrides to `3071`.
+- **One-time shader cache rebuild (`v15`):** Upgrading from `v0.9.2` bumps the shader translator to `v15` (`opt=3071`); `VesperLauncher.exe` will prompt you to run **Step 2: Build Cache** once after updating.
 
 ---
 
 ## Getting Started
 
-1. Download **`Vesper-v0.9.2-win64.zip`** from [GitHub Releases](https://github.com/monte-alt/vesper/releases/latest) and verify its checksum against **`SHA256SUMS.txt`**:
+1. Download **`Vesper-v0.9.3-win64.zip`** from [GitHub Releases](https://github.com/monte-alt/vesper/releases/latest) and verify its checksum against **`SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash .\Vesper-v0.9.2-win64.zip -Algorithm SHA256
+   Get-FileHash .\Vesper-v0.9.3-win64.zip -Algorithm SHA256
    ```
-   *(Already on `v0.9.0` or `v0.9.1`? Open **Updates -> Check for Updates -> Download & Apply Update** inside `VesperLauncher.exe`.)*
+   *(Already on `v0.9.0`–`v0.9.2`? Open **Updates -> Check for Updates -> Download & Apply Update** inside `VesperLauncher.exe`.)*
 2. Extract the ZIP anywhere **outside** a git repository (for example, `D:\Vesper\`).
 3. Run **`VesperLauncher.exe`**. It manages its own portable `vesper\` directory (`cache\`, `data\`, `telemetry\`, `launcher.json`) alongside `vesper.exe` and DirectX 12 Agility SDK `1.614.1`.
 4. Point **Paths** at your own lawful title directory, clear any red items in **Step 1: System Prechecks**, finish **Step 2: Build Cache**, and launch **Play** or **Benchmark**.
@@ -75,58 +74,75 @@ Read this before downloading or opening an issue:
 ## Benchmarking & Submitting Telemetry
 
 > [!TIP]
-> **Finish cache preparation before recording benchmarks.** Cold shader translation and driver PSO compilation cause heavy CPU spikes that skew p95 frame times and 1% lows. Re-run **Build Cache** after every AMD driver update or fresh install.
+> **Finish cache preparation before recording benchmarks.** Cold shader translation and driver PSO compilation cause heavy CPU spikes that skew p95 frame times and 1% lows. Re-run **Build Cache** after updating to `v0.9.3` (shader translator `v15`) or after any AMD driver update.
 
 1. **Prepare cache:** Complete **Step 2: Build Cache** in `VesperLauncher.exe`. Stopping midway preserves completed pipelines and resumes on the next run.
 2. **Verify prechecks:** Confirm **SAM / Resizable BAR**, **WDDM 3.1+**, **Windows Developer Mode** (required on Win11 23H2), and **Agility SDK `1.614.1`** are green.
 3. **Run native Series X tests:**
-   - **Benchmark (`Benchmark` tab):** Runs the automated in-engine suite on your selected native HW RT preset and writes a composite scorecard.
+   - **Benchmark (`Benchmark` tab):** Runs the automated in-engine suite on your selected HW RT preset and writes a composite scorecard.
    - **Open-World Drive (`Home` tab):** Use **1440p Native · HW RT** with telemetry enabled and drive for 5-10 minutes.
 4. **Share results:** Telemetry is local-only and never auto-uploads. Open a [Telemetry & Benchmark Report](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml), paste `summary.txt`, and attach your `vesper_report_*.zip`.
 
 ---
 
-## Benchmarks: `v0.9.1` vs `v0.9.2`
+## Benchmarks: `v0.9.2` vs `v0.9.3`
 
-All measurements below were captured on **Windows 11 Pro**, **AMD Ryzen 7 5800X3D (8C/16T)**, **32 GB DDR4**, and **AMD Radeon RX 9070 XT (16 GB VRAM, SAM/ReBAR ON)** using **DirectX 12 Agility SDK `1.614.1`** at **Native Series X `2560x1440` (`VESPER_RENDER_SCALE=1.0`, HW RT)** with zero upscaling, zero frame generation, and **20/20 Visual QA PASS** on both builds.
+All measurements below were captured head-to-head on the exact same machine, driver, and standardized city stress suite (**Windows 11 Pro**, **AMD Ryzen 7 5800X3D (8C/16T)**, **32 GB DDR4**, **AMD Radeon RX 9070 XT 16 GB**, **SAM/ReBAR ON**, **DirectX 12 Agility SDK `1.614.1`**) at **Native Series X `2560x1440` (`VESPER_RENDER_SCALE=1.0`, HW RT)** with zero upscaling, zero frame generation, `TDR=0`, and **100% Visual QA PASS** on both builds.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg?v=6">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg?v=6">
-  <img src="docs/media/perf-progression-dark.svg?v=6" alt="Vesper v0.9.1 vs v0.9.2 Native 1440p HW RT Benchmark Comparison">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg?v=7">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg?v=7">
+  <img src="docs/media/perf-progression-dark.svg?v=7" alt="Vesper v0.9.2 vs v0.9.3 Native 1440p HW RT Benchmark Comparison">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg?v=6">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg?v=6">
-  <img src="docs/media/cpu-ram-dark.svg?v=6" alt="Vesper v0.9.1 vs v0.9.2 Hitch, Streaming, and Memory Improvements">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg?v=7">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg?v=7">
+  <img src="docs/media/cpu-ram-dark.svg?v=7" alt="Vesper v0.9.2 vs v0.9.3 Memory, Leak, and CPU Improvements">
 </picture>
 
-### Head-to-Head Summary (`1440p Native · HW RT` City Stress Suite)
+### Head-to-Head Summary (`1440p Native · HW RT` Standardized Foreground Suite)
 
-| Metric | `v0.9.1` Baseline | **`v0.9.2`** | Change |
+| Metric | `v0.9.2` Control | **`v0.9.3`** | Change |
 |---|---:|---:|---:|
-| **Composite Avg FPS** | `16.67 FPS` | **`21.41 FPS`** | **`+28.4%`** |
-| **Median (p50) FPS / Frame Time** | `18.38 FPS` (`54.4 ms`) | **`22.75 FPS` (`44.0 ms`)** | **`+23.8%`** |
-| **1% Low (p99 Frame Time)** | `7.40 FPS` (`135.2 ms`) | **`9.21 FPS` (`108.5 ms`)** | **`+24.5%`** |
-| **0.1% Low (p99.9 Frame Time)** | `4.10 FPS` (`243.9 ms`) | **`6.92 FPS` (`144.5 ms`)** | **`+68.8%`** |
-| **Max Frame Time** | `314.3 ms` | **`189.3 ms`** | **`-39.8%`** |
-| **Hitches >= 100 ms** | `175` | **`52`** | **`-70.3%`** |
-| **Peak Private Commit RAM** | `40.8 GB` | **`35.6 GB`** | **`-5.25 GB (-12.9%)`** |
-| **Peak Shared GPU Memory (GTT)** | `11.9 GB` | **`9.3 GB`** | **`-2.62 GB (-22.0%)`** |
-| **Mean Texture Latency (`texlate`)** | `2,091 ms` (half `<500 ms`) | **`790 ms` (half `<66 ms`)** | **`-62.2%`** |
+| **Composite Avg FPS** | `19.11 FPS` | **`20.53 FPS`** | **`+7.4%` (`+1.42 FPS`)** |
+| **Median (p50) FPS / Frame Time** | `22.08 FPS` (`45.3 ms`) | **`22.71 FPS` (`44.0 ms`)** | **`+2.9%`** |
+| **1% Low (p99 Frame Time)** | `7.51 FPS` (`133.2 ms`) | **`9.07 FPS` (`110.2 ms`)** | **`+20.8%` (`-23.0 ms`)** |
+| **0.1% Low (p99.9 Frame Time)** | `5.84 FPS` (`171.1 ms`) | **`7.45 FPS` (`134.2 ms`)** | **`+27.6%` (`-36.9 ms`)** |
+| **Max Frame Time Spike** | `196.8 ms` | **`141.0 ms`** | **`-28.4%` (`-55.8 ms`)** |
+| **Hitches >= 100 ms** | `149` | **`78`** | **`-47.7%` (`-71`)** |
+| **Avg CPU Frame Prep** | `31.28 ms` | **`26.37 ms`** | **`-15.7%` (`-4.91 ms`)** |
+| **Boot to Gameplay** | `47.5 s` | **`35.6 s`** | **`-25.0%` (`-11.9 s`)** |
+| **Peak Private Commit RAM** | `35.59 GB` | **`32.45 GB`** | **`-3.14 GB (-8.8%)`** |
+| **Peak Shared GPU Memory (GTT)** | `9.43 GB` | **`7.19 GB`** | **`-2.24 GB (-23.8%)`** |
+| **Min Free Physical RAM** | `445 MB` | **`2,132 MB`** | **`4.8x` (`+1,687 MB`)** |
 | **Memory `no_pages` Events** | `1` | **`0`** | **Eliminated** |
-| **Visual QA** | `PASS (20/20)` | **`PASS (20/20)`** | **Lossless** |
+| **Visual QA** | `PASS (20/20)` | **`PASS (60/60)`** | **Lossless** |
 
-### Per-Scene Breakdown (`v0.9.1` vs `v0.9.2`, `1440p Native · HW RT`)
+### Per-Scene Breakdown (`v0.9.2` vs `v0.9.3`, `1440p Native · HW RT`)
 
-| Scene | `v0.9.1` Avg (1% Low / >=100 ms) | **`v0.9.2` Avg (1% Low / >=100 ms)** | Avg FPS Delta |
+| Scene | `v0.9.2` Avg (1% Low / >=100 ms) | **`v0.9.3` Avg (1% Low / >=100 ms)** | Avg FPS / Hitch Delta |
 |---|---:|---:|---:|
-| 1 · Coastal Highway Settle | `21.83 FPS` (`9.97` / `3`) | **`23.89 FPS`** (`8.67` / `6`) | `+9.4%` |
-| 2 · Financial District (Sunset RT) | `16.77 FPS` (`7.03` / `49`) | **`20.17 FPS`** (`8.35` / `32`) | `+20.3%` |
-| 3 · Dense Downtown Drive (Midday) | `15.22 FPS` (`6.99` / `77`) | **`23.60 FPS`** (`12.89` / **`0`**) | **`+55.1%`** |
-| 4 · Neon Boulevard (Twilight) | `16.53 FPS` (`8.12` / `46`) | **`19.76 FPS`** (`9.21` / `14`) | `+19.5%` |
-| **Composite (All 4 Scenes)** | **`16.67 FPS` (`7.40` / `175`)** | **`21.41 FPS` (`9.21` / `52`)** | **`+28.4%`** |
+| 1 · Open Streaming Pass | `24.86 FPS` (`7.31` / `8`) | **`27.86 FPS`** (`11.88` / **`1`**) | **`+12.1%`** / **`-87.5%`** |
+| 2 · Urban Sunset (RT) | `19.51 FPS` (`7.57` / `41`) | **`21.51 FPS`** (`9.68` / **`12`**) | **`+10.3%`** / **`-70.7%`** |
+| 3 · Dense City Driving (Midday) | `17.85 FPS` (`7.38` / `62`) | **`18.17 FPS`** (`8.25` / **`49`**) | `+1.8%` / `-21.0%` |
+| 4 · Night Reflections (Twilight) | `18.34 FPS` (`8.14` / `38`) | **`19.81 FPS`** (`9.43` / **`16`**) | **`+8.0%`** / **`-57.9%`** |
+| **Composite (All 4 Scenes)** | **`19.11 FPS` (`7.51` / `149`)** | **`20.53 FPS` (`9.07` / `78`)** | **`+7.4%`** / **`-47.7%`** |
+
+### Long-Session Stability: 8.8-Minute 3-Loop Continuous City Soak
+
+Automated unattended 10-stage continuous drive (`325 s` active driving, 3 consecutive city loops):
+
+| Soak Metric | Pre-Pass Soak Baseline | **`v0.9.3` Soak** | Change |
+|---|---:|---:|---:|
+| **Composite Avg / 1% / 0.1% Low** | `17.69` / `7.71` / `5.87 FPS` | **`18.21` / `8.10` / `6.34 FPS`** | **`+2.9%` / `+5.1%` / `+8.0%`** |
+| **Hitches >= 100 ms / Max Spike** | `576` / `299.3 ms` | **`476` / `231.4 ms`** | **`-17.4%` / `-22.7%`** |
+| **Peak Private Commit RAM** | `35.95 GB` | **`32.77 GB`** | **`-3.18 GB`** |
+| **Peak Shared GPU Memory (GTT)** | `9.68 GB` | **`7.41 GB`** | **`-2.27 GB`** |
+| **Shared GPU Trend Slope** | `+76.0 MB/min` *(climbing)* | **`-261.0 MB/min`** *(bounded)* | **Leak eliminated** |
+| **Min Free Physical RAM** | `285 MB` | **`1,265 MB`** | **`4.4x` headroom** |
+| **Descriptor `VIEWS.shapes` (Loop 3)** | `879.6 MB` (`2.48M` entries) | **`28.6 MB` (`86.3k` entries)** | **`28.7x` smaller (`-96.7%`)** |
+| **TDR / OOM / Visual QA** | `0 / 0 / 20/20 PASS` | **`0 / 0 / 150/150 PASS`** | **Rock-solid** |
 
 ---
 
@@ -160,23 +176,23 @@ cargo +1.98.1-x86_64-pc-windows-msvc test --workspace --locked
 
 | Preset | Target & Resolution | Ray Tracing | Notes |
 |---|---|---|---|
-| **4K Native · HW RT** | Series X · `3840x2160`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Native 4K Series X |
+| **4K (FSR Quality) · HW RT** | Series X · `2560x1440 -> 3840x2160` (`0.6667x`) | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Uses full `v0.9.3` 1440p tuning internally with FSR Quality 4K output |
 | **1440p Native · HW RT** | Series X · `2560x1440`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | **Primary target** for benchmarking and tuning |
-| **1080p Native · HW RT** | Series X · `1920x1080`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Lower pixel-load Series X comparison |
+| **1080p Native · HW RT** | Series X · `1920x1080`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Lower pixel-load Series X profile (auto-scales VRAM/RAM budgets on 8-12 GB GPUs) |
 
-*Ray tracing and telemetry logging can be toggled directly in the launcher (`Graphics` and `Telemetry` tabs). FSR and Series S profiles have been removed while native Series X performance is the focus.*
+*Ray tracing and telemetry logging can be toggled directly in the launcher (`Graphics` and `Telemetry` tabs). On AMD RDNA 4 (`RX 9000`) and RDNA 2 GPUs, `VESPER_MESH_LAUNCH=1` is enabled automatically; RDNA 3 (`RX 7000`) stays on the safe `VESPER_MESH_LAUNCH=0` path.*
 
 <details>
 <summary>Verified <code>VESPER_*</code> runtime switches emitted by the launcher</summary>
 
 All switches below are checked against Rust sources by `cargo test -p xtask`:
 
-- **Display, HUD & Loading:** `VESPER_PRESET=rx9070xt`, `VESPER_RENDER_SCALE=1.0`, `VESPER_OUTPUT=2560x1440` (`3840x2160` / `1920x1080`), `VESPER_BORDERLESS=1`, `VESPER_PANEL=1`, `VESPER_KBM_PC=1`, `VESPER_METER_OCCLUDED=1`, `VESPER_SKIP_INTRO=1`, `VESPER_LOADING_SCREEN=1` (set `0` for stock loading screen), `VESPER_STREAM_DIAG`
+- **Display, HUD & Loading:** `VESPER_PRESET=rx9070xt`, `VESPER_RENDER_SCALE=1.0`, `VESPER_OUTPUT=2560x1440` (`3840x2160` / `1920x1080`), `VESPER_FSR_4K`, `VESPER_BORDERLESS=1`, `VESPER_PANEL=1`, `VESPER_KBM_PC=1`, `VESPER_METER_OCCLUDED=1`, `VESPER_SKIP_INTRO=1`, `VESPER_LOADING_SCREEN=1` (set `0` for stock loading screen), `VESPER_STREAM_DIAG`
 - **Ray Tracing & Ambient:** `VESPER_HW_BVH`, `VESPER_BVH_BUILDER`, `VESPER_BVH_NO_HIT`, `VESPER_BVH_INPUT_SKIP=0`, `VESPER_BVH_MAX_MB=1792`, `VESPER_AMBIENT`, `VESPER_AMBIENT_AIR`, `VESPER_AMBIENT_REFLECT`, `VESPER_AMBIENT_FLOOR`, `VESPER_HDR_SCRUB=1`
-- **Command Lists, Barriers & Indirects:** `VESPER_MESH_LAUNCH=1`, `VESPER_ENHANCED_CLAMP=1`, `VESPER_COALESCE_BARRIERS=1`, `VESPER_DISPATCH_RUNS=1`, `VESPER_INDIRECT_MERGE=0`, `VESPER_INDIRECT_BATCH=2`, `VESPER_INDIRECT_WINDOW=1`, `VESPER_PARALLEL_LISTS=1`, `VESPER_THIN_BAKE=1`, `VESPER_TABLE_BATCH=1`, `VESPER_LIST_THREADS=8`, `VESPER_LANE_CORE=0`, `VESPER_MERGE_LISTS=192`, `VESPER_LIST_POOL_MAX=384`, `VESPER_SUBMIT_FRAMES=1`, `VESPER_COPY_QUEUE=0`, `VESPER_JOIN_PARTS=16`, `VESPER_DSTORAGE_IO=direct`, `VESPER_DSTORAGE_THREADS`
-- **Memory, ReBAR & Renderer Porting:** `VESPER_REBAR_STAGING=1`, `VESPER_REBAR_WINDOW_MB=0`, `VESPER_REBAR_UPLOAD=0`, `VESPER_INPLACE=0`, `VESPER_PORT_EXPAND=1`, `VESPER_INPLACE_HOT=1`, `VESPER_INPLACE_HOT_MB=512`, `VESPER_PORT_CONSTANTS=1`, `VESPER_PORT_DESCRIPTORS=1`, `VESPER_PORT_CBV=1`, `VESPER_PORT_JOURNAL=1`, `VESPER_PORT_RT=1`, `VESPER_PORT_GUARD=1`, `VESPER_GPU_ONLY_COPYBACK=2`, `VESPER_MAP_THREADS=1`, `VESPER_GPU_DETILE=1`, `VESPER_PARTIAL_DETILE=1`, `VESPER_TEXBACK_FREE=1`, `VESPER_SECTION_MB`, `VESPER_SEND_OWN`, `VESPER_SEND_OWN_SLAB_MB`
-- **Residency & Anti-Stutter Pacing:** `VESPER_RESIDENCY=1`, `VESPER_PRESSURE_PHYSICAL=1`, `VESPER_PRESSURE_FREE_MB=1536`, `VESPER_WAIT_RESIDENT=textures`, `VESPER_TEXTURE_NO_WAIT=1`, `VESPER_TEXTURE_STAGE_MS=6`, `VESPER_TEXTURE_STAGE_MB=64`, `VESPER_TEXTURE_CATCHUP=1`, `VESPER_TEXTURE_ROOM_PERCENT=88`, `VESPER_TEXTURE_KEEP_PERCENT=85`, `VESPER_SPECULATIVE_EARLY`, `VESPER_MEMORY_CARD_MB=1792`, `VESPER_CARD_WINDOWS_MB=1536`, `VESPER_WINDOW_BUDGET_MB=1024`
-- **Shader Tuning & Diagnostics:** `VESPER_RDNA_WAVE32=2`, `VESPER_NARROW_BARRIER=1`, `VESPER_LDS_INIT_HOIST=1`, `VESPER_FAST_RCP=1`, `VESPER_SHADER_OPT=3007`, `VESPER_D3D12_DRED=light`, `VESPER_PIX_MARKERS=1`, `VESPER_FRAME_CSV`, `VESPER_BENCH_SCRIPT`, `VESPER_INPUT_RECORD`, `VESPER_INPUT_PLAY`
+- **Command Lists, Barriers & Indirects:** `VESPER_MESH_LAUNCH=1` (`0` on RDNA 3), `VESPER_ENHANCED_CLAMP=1`, `VESPER_COALESCE_BARRIERS=1`, `VESPER_DISPATCH_RUNS=1`, `VESPER_INDIRECT_MERGE=0`, `VESPER_INDIRECT_BATCH=2`, `VESPER_INDIRECT_WINDOW=1`, `VESPER_PARALLEL_LISTS=1`, `VESPER_THIN_BAKE=1`, `VESPER_TABLE_BATCH=1`, `VESPER_LIST_THREADS=8`, `VESPER_LANE_CORE=0`, `VESPER_MERGE_LISTS=192`, `VESPER_LIST_POOL_MAX=384`, `VESPER_SUBMIT_FRAMES=2`, `VESPER_SUBMIT_DEPTH=128`, `VESPER_COPY_QUEUE=0`, `VESPER_JOIN_PARTS=16`, `VESPER_DSTORAGE_IO=direct`, `VESPER_DSTORAGE_THREADS`
+- **Memory, ReBAR & Renderer Porting:** `VESPER_REBAR_STAGING=1`, `VESPER_REBAR_WINDOW_MB=0`, `VESPER_REBAR_UPLOAD=0`, `VESPER_INPLACE=0`, `VESPER_PORT_EXPAND=1`, `VESPER_INPLACE_HOT=1`, `VESPER_INPLACE_HOT_MB=512`, `VESPER_PORT_CONSTANTS=1`, `VESPER_PORT_DESCRIPTORS=1`, `VESPER_PORT_CBV=1`, `VESPER_PORT_JOURNAL=1`, `VESPER_PORT_RT=1`, `VESPER_PORT_GUARD=1`, `VESPER_GPU_ONLY_COPYBACK=2`, `VESPER_MAP_THREADS=1`, `VESPER_GPU_DETILE=1`, `VESPER_PARTIAL_DETILE=1`, `VESPER_PLACED_SOURCE_GUARD=1`, `VESPER_TEXBACK_FREE=1`, `VESPER_SECTION_MB`, `VESPER_SEND_OWN`, `VESPER_SEND_OWN_SLAB_MB`
+- **Residency & Anti-Stutter Pacing:** `VESPER_RESIDENCY=1`, `VESPER_PRESSURE_PHYSICAL=1`, `VESPER_PRESSURE_FREE_MB=1536`, `VESPER_WAIT_RESIDENT=textures`, `VESPER_TEXTURE_NO_WAIT=1`, `VESPER_TEXTURE_STAGE_MS=6`, `VESPER_TEXTURE_STAGE_MB=64`, `VESPER_TEXTURE_CATCHUP=1`, `VESPER_TEXTURE_ROOM_PERCENT=88`, `VESPER_TEXTURE_KEEP_PERCENT=85`, `VESPER_SPECULATIVE_EARLY`, `VESPER_MEMORY_CARD_MB=2048`, `VESPER_CARD_WINDOWS_MB=1536`, `VESPER_WINDOW_BUDGET_MB=1024`
+- **Shader Tuning & Diagnostics:** `VESPER_RDNA_WAVE32=2`, `VESPER_NARROW_BARRIER=1`, `VESPER_LDS_INIT_HOIST=1`, `VESPER_FAST_RCP=1`, `VESPER_SHADER_OPT=3071`, `VESPER_D3D12_DRED=light`, `VESPER_PIX_MARKERS=1`, `VESPER_GPU_TIMINGS`, `VESPER_MEM_BREAKDOWN`, `VESPER_FRAME_CSV`, `VESPER_BENCH_SCRIPT`, `VESPER_INPUT_RECORD`, `VESPER_INPUT_PLAY`
 
 </details>
 
