@@ -1018,6 +1018,25 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    // With `VESPER_TAIL_MAPPED=1`: what cutting root views' windows where
+    // the title's mapped memory ends saved, and whether a bind was ever
+    // handed a window too short.
+    if let Some(cut) = crate::shadow::tails_cut() {
+        tracing::info!(
+            "memory, root views' windows cut where the mapped memory ends: {} cut, {:.0} MB left \
+             out; {} times outgrown by what the title mapped, {} outgrown windows let go {:.0} MB; \
+             too short for their stretch: {} at first lookup, {} still after looking again, {} \
+             in a list's slot cache",
+            cut[0],
+            mb(cut[1]),
+            cut[2],
+            cut[3],
+            mb(cut[4]),
+            cut[5],
+            cut[6],
+            cut[7],
+        );
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),

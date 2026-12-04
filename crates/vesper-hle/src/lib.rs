@@ -17,6 +17,7 @@ mod image_watch;
 pub use vesper_gpu::frame_phase;
 pub use vesper_gpu::frames_begun;
 pub use vesper_gpu::bench_telemetry;
+pub use vesper_gpu::live_controls;
 pub use modules::gameinput::{BenchPad, set_bench_pad};
 
 pub mod modules;

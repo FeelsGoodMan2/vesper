@@ -147,13 +147,27 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
+    // The title occasionally queries `XGCreateTextureComputer` with a 1x1 1D
+    // placeholder whose format is `DXGI_FORMAT_UNKNOWN` (0) and uses the
+    // returned pointer without checking HRESULT; fall back to 1 byte/element
+    // (`DXGI_FORMAT_R8_UNORM` = 61) so the placeholder layout succeeds safely.
+    const DXGI_FORMAT_R8_UNORM: u32 = 61;
+    let format = if desc.format == 0
+        && desc.dimension == TEXTURE_1D
+        && desc.width <= 1
+        && desc.height <= 1
+    {
+        DXGI_FORMAT_R8_UNORM
+    } else {
+        desc.format
+    };
     let texture = Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
         depth_or_array: u32::from(desc.depth_or_array),
         mips: u32::from(desc.mips),
-        format: desc.format,
+        format,
         samples: desc.samples.max(1),
         swizzle,
     })
@@ -780,5 +794,15 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
+    }
+
+    #[test]
+    fn unknown_format_1x1_1d_placeholder_succeeds() {
+        let mut placeholder = desc(1, 1, 1, 0, 0);
+        placeholder.dimension = TEXTURE_1D;
+        let mut c = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&placeholder, &mut c), S_OK);
+        assert!(!c.is_null());
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 }

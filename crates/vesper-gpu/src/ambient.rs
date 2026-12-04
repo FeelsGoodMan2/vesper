@@ -1267,7 +1267,10 @@ pub(crate) fn scrub_2d_dispatch(
         state.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         state.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
         state.SetPipelineState(pso);
-        list.list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        let gx = size[0].div_ceil(8);
+        let gy = size[1].div_ceil(8);
+        list.list.Dispatch(gx, gy, 1);
+        list.ran_dispatch(windows::core::Interface::as_raw(pso) as usize, "[vesper hdr scrub]", [gx, gy, 1], &[]);
     }
     true
 }

@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod submit_order;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -98,6 +99,23 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// Set while recording for a decoration/ped bake (`BAKING`) so submission-
+    /// time `refresh()` waits on remaps and never skips guarded checks.
+    exact: std::sync::atomic::AtomicBool,
+    /// True once `detile_masked` has written real texels into the staging buffer.
+    populated: std::sync::atomic::AtomicBool,
+    /// Fingerprint of the exact title slice last detiled (`0`: none yet).
+    detiled_print: std::sync::atomic::AtomicU64,
+    /// True if the exact title slice last detiled was all zeros.
+    detiled_zero: std::sync::atomic::AtomicBool,
+}
+
+/// Whether unpopulated/skipped texture uploads are blocked from copying zeros
+/// or flipping late-shown descriptor slots (`VESPER_GUARD_ZERO_FLIPS=1` enables;
+/// off by default; mip-upgrade flips remain guarded unconditionally).
+pub(crate) fn guard_zero_flips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_GUARD_ZERO_FLIPS").is_some_and(|v| v == "1"))
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -202,7 +220,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             Some(through) => through.clone(),
             None => {
                 // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let (mut of_from, mut of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                of_from.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                    crate::resource::typed_copy_format(of_from.Format.0 as u32) as i32,
+                );
+                of_to.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+                    crate::resource::typed_copy_format(of_to.Format.0 as u32) as i32,
+                );
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -559,6 +583,17 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Maximum number of `HERO LEAD` placed-in-host-written warnings emitted per run.
+const HERO_LEAD_CAP: u64 = 200;
+
+static HERO_LEADS_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOST_WRITTEN_AT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn hero_leads_open() -> bool {
+    HERO_LEADS_SAID.load(std::sync::atomic::Ordering::Relaxed) < HERO_LEAD_CAP
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
@@ -567,15 +602,17 @@ pub(crate) fn host_written(resource: This) {
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    // Stop feeding this diagnostic map once the warning cap is reached.
+    if new && hero_leads_open() && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if hero_leads_open() {
+                map.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+                HOST_WRITTEN_AT_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 }
@@ -593,6 +630,9 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !hero_leads_open() || !HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let hit = {
         let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
@@ -601,8 +641,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .map(|(at, d)| (*at, *d))
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        let prev = HERO_LEADS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prev < HERO_LEAD_CAP {
             tracing::warn!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
@@ -618,6 +658,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_format = format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
+        }
+        if prev + 1 >= HERO_LEAD_CAP {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -645,7 +690,13 @@ pub(crate) fn forget(resource: usize) {
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if HOST_WRITTEN_AT_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, d| d.5 != resource);
+        if map.is_empty() {
+            HOST_WRITTEN_AT_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -923,6 +974,9 @@ fn upload_from_inner(list: &HostList, resource: This, first: u32) {
         // A draw samples it through a table: kept and checked from here on.
         staging.once.store(false, Relaxed);
     }
+    if BAKING.get() {
+        staging.exact.store(true, std::sync::atomic::Ordering::Release);
+    }
     staging.used.store(crate::host::moment(), Relaxed);
     // Levels on demand: a view of the texture now starts at another
     // level, or another texture now starts inside its span, with no byte
@@ -964,12 +1018,17 @@ fn upload_from_inner(list: &HostList, resource: This, first: u32) {
     // title memory changes (including 3-buffer Bink video rings) and eliminates
     // the race with `VESPER_JOIN_PARTS` / `VESPER_PARALLEL_LISTS`.
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-    list.defer_texture(PreludeUpload {
+    let upload = PreludeUpload {
         staging,
         copy,
         resource: resource as usize,
         on_demand,
-    });
+    };
+    if submit_order::routing() {
+        submit_order::enqueue(upload);
+    } else {
+        list.defer_texture(upload);
+    }
 }
 
 /// Pure claim helper for [`PreludeUpload::finish_refresh`]: returns
@@ -1007,6 +1066,14 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<UploadPlan> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let was_exact = self.staging.exact.swap(false, AcqRel);
+        let populated = self.staging.is_populated();
+        if guard_zero_flips() && !populated && self.staging.once.load(Relaxed) && !was_exact {
+            crate::descriptor::host::read_short(self.staging.memory as u64);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            return None;
+        }
         let (claimed, pending_subs) = {
             let _last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
             let claimed = claim_upload(&self.staging.uploaded, &self.staging.dirty);
@@ -1048,8 +1115,8 @@ impl PreludeUpload {
             if waiting {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
-        } else {
-            self.staging.note_held();
+        } else if populated {
+            self.staging.note_held(&self.copy);
         }
         Some(UploadPlan {
             first_upload,
@@ -1121,7 +1188,7 @@ impl PreludeUpload {
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: self.staging.subresource_index(i),
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1157,7 +1224,10 @@ fn prefill_levels(
     };
     let texture = &copy.texture;
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let mut d = unsafe { texture.GetDesc() };
+    d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+        crate::resource::typed_copy_format(d.Format.0 as u32) as i32,
+    );
     if levels == 0 || levels > u32::from(d.MipLevels) || d.DepthOrArraySize != 1 {
         return false;
     }
@@ -1224,7 +1294,10 @@ impl Drop for Claimed {
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let mut d = unsafe { texture.GetDesc() };
+    d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+        crate::resource::typed_copy_format(d.Format.0 as u32) as i32,
+    );
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
     let count = u32::from(d.MipLevels) * layers;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
@@ -1294,7 +1367,10 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         const COPY_DEST: u32 = 0x400;
         crate::list::ensure_state(list, resource, COPY_DEST);
         // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let mut d = unsafe { texture.GetDesc() };
+        d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+            crate::resource::typed_copy_format(d.Format.0 as u32) as i32,
+        );
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut bytes = 0u64;
@@ -1430,11 +1506,35 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// Host D3D12 subresource index for staging part `i`, accounting for
+    /// multi-slice array/cube textures even when `first > level0`.
+    pub(crate) fn subresource_index(&self, i: usize) -> u32 {
+        let (mip, slice) = self.part(i);
+        (mip - self.level0) + slice * (self.mips - self.level0)
+    }
+
+    /// True once `detile_masked` has written real texels into this staging buffer.
+    pub(crate) fn is_populated(&self) -> bool {
+        self.populated.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Exact fingerprint of the title slice last detiled (`0`: none) and
+    /// whether that slice was all zeros.
+    pub(crate) fn detiled_fingerprint(&self) -> (u64, bool) {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.detiled_print.load(Acquire), self.detiled_zero.load(Acquire))
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
-    fn note_held(&self) {
+    fn note_held(&self, copy: &crate::resource::HostTexture) {
+        if !self.is_populated() {
+            return;
+        }
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        copy.populated_from
+            .fetch_min(self.first, std::sync::atomic::Ordering::Release);
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1466,6 +1566,7 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
+        let baking = BAKING.get() || self.exact.load(std::sync::atomic::Ordering::Acquire);
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let guard_on = *GUARD.get_or_init(|| std::env::var_os("VESPER_TEXTURE_GUARD").is_none_or(|v| v != "0"));
         let mut blind = false;
@@ -1545,7 +1646,6 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            let baking = BAKING.get();
             if !baking && (unwritten || guarded_dirty_mask == Some(0)) && !turn && !hot {
                 return 0;
             }
@@ -1565,7 +1665,7 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let _mapped = if no_wait() && !baking {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -1711,7 +1811,7 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 {
+            if got != 0 && (!guard_zero_flips() || !fingerprint_and_zero(read).1) {
                 let had_prev = last.hash.is_some();
                 last.hash = Some(digest(read));
                 let sub_mask = self.changed_subs_by_hash(read, last, had_prev);
@@ -1861,6 +1961,12 @@ impl Staging {
                 }
                 last.gpu_seeded = true;
             }
+            if self.once.load(std::sync::atomic::Ordering::Relaxed) || guard_zero_flips() {
+                let (fp, all_zero) = fingerprint_and_zero(tiled);
+                self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
+                self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);
+            }
+            self.populated.store(true, std::sync::atomic::Ordering::Release);
             self.dirty_subs
                 .fetch_or(sub_mask & all, std::sync::atomic::Ordering::Release);
             self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -1894,6 +2000,12 @@ impl Staging {
         }
         // Publish dirty only after `detiled` and every texel in `self.data`
         // have been written so a prelude upload never reads half-detiled bytes.
+        if self.once.load(std::sync::atomic::Ordering::Relaxed) || guard_zero_flips() {
+            let (fp, all_zero) = fingerprint_and_zero(tiled);
+            self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
+            self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);
+        }
+        self.populated.store(true, std::sync::atomic::Ordering::Release);
         self.dirty_subs
             .fetch_or(sub_mask & all, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -1915,6 +2027,36 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
+}
+
+/// Fingerprint of an in-memory byte slice matching [`fingerprint`]'s exact
+/// window layout, never 0.
+pub(crate) fn fingerprint_and_zero(bytes: &[u8]) -> (u64, bool) {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    let mut print = 0u128;
+    let mut all_zero = true;
+    let mut mix = |slice: &[u8]| {
+        print = print.rotate_left(37) ^ digest(slice).0;
+        if all_zero && slice.iter().any(|&b| b != 0) {
+            all_zero = false;
+        }
+    };
+    if len <= 3 * WINDOW {
+        mix(bytes);
+    } else {
+        mix(&bytes[..WINDOW]);
+        let mid = (len / 2) & !0xfff;
+        mix(&bytes[mid..mid + WINDOW]);
+        mix(&bytes[len - WINDOW..]);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    (u64::from_le_bytes(first) | 1, all_zero)
+}
+
+#[cfg(test)]
+pub(crate) fn fingerprint_bytes(bytes: &[u8]) -> u64 {
+    fingerprint_and_zero(bytes).0
 }
 
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
@@ -2263,7 +2405,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     }
     let host = host()?;
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let mut d = unsafe { texture.GetDesc() };
+    d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+        crate::resource::typed_copy_format(d.Format.0 as u32) as i32,
+    );
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
@@ -2354,6 +2499,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        exact: std::sync::atomic::AtomicBool::new(false),
+        populated: std::sync::atomic::AtomicBool::new(false),
+        detiled_print: std::sync::atomic::AtomicU64::new(0),
+        detiled_zero: std::sync::atomic::AtomicBool::new(false),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2497,6 +2646,32 @@ mod prelude_upload_tests {
         // must also upload immediately, never alternating upload/skip.
         dirty.store(true, Release);
         assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+    }
+
+    #[test]
+    fn fingerprint_bytes_matches_fingerprint_small_and_large() {
+        for len in [128usize, 48 * 1024, 48 * 1024 + 17, 256 * 1024 + 313] {
+            let buf: Vec<u8> = (0..len).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
+            let from_slice = super::fingerprint_bytes(&buf);
+            let from_addr = super::fingerprint(buf.as_ptr() as u64, len as u64);
+            assert_ne!(from_slice, 0);
+            assert_eq!(from_slice, from_addr, "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_and_zero_checks_sampled_windows_only() {
+        for len in [128usize, 48 * 1024, 256 * 1024] {
+            let mut buf = vec![0u8; len];
+            let (fp_z, is_z) = super::fingerprint_and_zero(&buf);
+            assert!(is_z, "expected all-zero at len={len}");
+            assert_eq!(fp_z, super::fingerprint_bytes(&buf));
+
+            buf[len - 1] = 1;
+            let (fp_nz, is_nz) = super::fingerprint_and_zero(&buf);
+            assert!(!is_nz, "expected non-zero tail at len={len}");
+            assert_eq!(fp_nz, super::fingerprint_bytes(&buf));
+        }
     }
 
     #[test]
@@ -2711,6 +2886,28 @@ mod prelude_upload_tests {
         };
         assert_eq!(release(placed), 0);
         assert_eq!(release(source), 0);
+    }
+
+    #[test]
+    fn hero_lead_map_clears_and_stops_growing_after_cap() {
+        use super::{
+            HERO_LEAD_CAP, HERO_LEADS_SAID, HOST_WRITTEN_AT, HOST_WRITTEN_AT_NONEMPTY, hero_leads_open,
+            placed_in_host_written,
+        };
+        use std::sync::atomic::Ordering;
+        let prev_said = HERO_LEADS_SAID.swap(HERO_LEAD_CAP - 1, Ordering::SeqCst);
+        {
+            let mut map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(0x1000_0000, (0x1000, 64, 64, 1, 28, 0xdeadbeef));
+            HOST_WRITTEN_AT_NONEMPTY.store(true, Ordering::Release);
+        }
+        // Trigger the 200th warning: should clear `HOST_WRITTEN_AT` and close the gate.
+        placed_in_host_written(0x1000_0100, &[0u32; 14]);
+        assert!(!hero_leads_open());
+        assert!(!HOST_WRITTEN_AT_NONEMPTY.load(Ordering::Acquire));
+        assert!(HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // Restore prior counter state for any parallel tests.
+        HERO_LEADS_SAID.store(prev_said, Ordering::SeqCst);
     }
 }
 

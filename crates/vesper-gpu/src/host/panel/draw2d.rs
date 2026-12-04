@@ -6,9 +6,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::font::{GLYPH, Weight, draw_text_mid, glyph, measure};
 
-/// Integer scale for the swap-chain height: 1x up to 1600p, 2x at 4K.
-pub(super) fn auto_scale(height: u32) -> u32 {
-    if height >= 1800 { 2 } else { 1 }
+/// Integer scale for the active display height: 1x through 4K (`<= 2160p`),
+/// keeping the menu and HUD compact even under 4K supersampling + 0.67x render scale;
+/// 2x auto-activates only above 4K (`>= 2800px` visible height) or via manual 2x.
+pub(super) fn auto_scale(swapchain_height: u32, client_height: Option<u32>) -> u32 {
+    let visible_h = match client_height {
+        Some(ch) if ch > 0 => swapchain_height.min(ch),
+        _ => swapchain_height,
+    };
+    if visible_h >= 2800 { 2 } else { 1 }
 }
 
 /// Framerate-independent exponential smoothing (`cur -> target`).

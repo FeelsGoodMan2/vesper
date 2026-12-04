@@ -253,6 +253,6 @@ pub use port::exclude_alias as port_exclude_alias;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_watched,
+    title_memory_written, writing as kernel_will_write,
 };

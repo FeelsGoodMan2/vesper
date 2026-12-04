@@ -335,7 +335,7 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         opcode: u8,
     ) -> Vec<V> {
-        use super::super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY_VAS};
+        use super::super::shader::{MEMORY_PAGES, SLOT_MEMORY_VAS};
 
         let zero = self.s.m.i32(0);
         let one = self.s.m.i32(1);
@@ -472,10 +472,10 @@ impl<'a> Lower<'a> {
         let btrue = self.s.m.bool(true);
         let not_contig = self.s.m.bin(cc, Bin::Xor, next_contig, btrue);
         let need_box32_fit = self.s.m.bin(cc, Bin::And, is_box32, not_contig);
-        let max_box32 = self.s.m.i32(0xFF80);
-        let max_node64 = self.s.m.i32(0xFFC0);
-        let max_within = self.s.m.select(cc, need_box32_fit, max_box32, max_node64);
-        let fits_in_page = self.s.m.cmp(cc, pred::IULE, within, max_within);
+        let last_slot = self.s.m.i32(0xFFC0);
+        let at_end = self.s.m.cmp(cc, pred::EQ, within, last_slot);
+        let straddles = self.s.m.bin(cc, Bin::And, need_box32_fit, at_end);
+        let fits_in_page = self.s.m.bin(cc, Bin::Xor, straddles, btrue);
         let ok0 = self.s.m.bin(cc, Bin::And, mapped, in_dir);
         let use_hw = self.s.m.bin(cc, Bin::And, ok0, fits_in_page);
         self.s
@@ -549,29 +549,10 @@ impl<'a> Lower<'a> {
             Term::CondBr(ok0, straddle_box32_block, fault_block),
         );
 
-        // Unmapped or out-of-directory node: record fault (if `in_dir`) and
-        // return `NONE` (box) or `MISS` (triangle) directly with zero SW BVH code.
+        // Unmapped or out-of-directory node: record deferred fault (if `in_dir`)
+        // and return `NONE` (box) or `MISS` (triangle) directly with zero SW BVH code.
         self.cur = fault_block;
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(in_dir));
-        let fc = self.cur;
-        debug_assert!(MEMORY_FAULTS.is_power_of_two());
-        let mask_faults = self.s.m.i32(MEMORY_FAULTS - 1);
-        let f_idx = self.s.m.bin(fc, Bin::And, page, mask_faults);
-        let f_zero = self.s.m.cmp(fc, pred::EQ, f_idx, zero);
-        let f_idx = self.s.m.select(fc, f_zero, one, f_idx);
-        let f_place = self.s.m.bin(fc, Bin::Shl, f_idx, two);
-        let void = self.s.t.void;
-        let mask1 = self.s.m.i8(1);
-        self.s.op(
-            fc,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, f_place, iu, page, iu, iu, iu, mask1, align],
-        );
-        self.end_guarded(noting, &[]);
+        self.record_memory_fault(in_dir, page);
         let fault_end = self.cur;
         let pair = self.s.m.bin(fault_end, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(fault_end, pred::EQ, pair, k4);
@@ -1333,6 +1314,11 @@ mod tests {
         assert!(shader.root_uavs.contains(&crate::emit::SLOT_AMD_EXT));
         assert!(shader.root_srvs.contains(&crate::emit::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&crate::emit::SLOT_FAULTS));
+        assert!(shader.written_root_uavs.contains(&crate::emit::SLOT_FAULTS));
+        assert!(
+            shader.has_fault_slot,
+            "deferred fault lowering must create @fault_page"
+        );
         assert!(direct_shader.root_srvs.contains(&crate::emit::SLOT_MEMORY_VAS));
         assert!(direct_shader.root_uavs.contains(&crate::emit::SLOT_AMD_EXT));
         let v_path = crate::emit::validator::Validator::default_path();

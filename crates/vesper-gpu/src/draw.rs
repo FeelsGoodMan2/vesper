@@ -301,6 +301,16 @@ fn indirect_merge() -> bool {
     crate::toggled!("VESPER_INDIRECT_MERGE")
 }
 
+/// Metadata for a merged [`Pending`] indirect run, recorded only when DRED
+/// tracking is active (`dred_on() || dred_light()`).
+struct PendingNote {
+    pipeline: usize,
+    name: String,
+    kind: u32,
+    arg_addr: u64,
+    user: Vec<u32>,
+}
+
 /// The records a run of indirect calls has asked for and that are not drawn
 /// yet ([`indirect_merge`]): drawn as one `ExecuteIndirect` when the run ends.
 struct Pending {
@@ -309,6 +319,7 @@ struct Pending {
     first: u64,
     step: u32,
     count: u32,
+    note: Option<PendingNote>,
 }
 
 /// Whether indirect draws that read record after record of one argument
@@ -506,43 +517,92 @@ struct Batch {
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
+/// Each `vesper-list` worker keeps a thread-local MRU ring first so parallel
+/// workers do not thrash each other's active argument buffers or contend on
+/// the global fallback mutex.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
+thread_local! {
+    static LOCAL_ARGUMENT_COPIES: std::cell::RefCell<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Recent argument-buffer copies for `first`, preferring this thread's MRU
+/// ring and filling any remaining slots from [`ARGUMENT_COPIES`].
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource, bool)> {
     let first_id = first.id();
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(crate::indirect::batch::SOURCES);
-    let mut first_at_front = false;
-    let mut any_dead = false;
-    let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
-    let mut keep_len = 0usize;
-    for (idx, weak) in copies.iter().enumerate() {
-        match weak.upgrade() {
-            Some(s) => {
-                let id = s.id();
-                if id == first_id {
-                    if idx == 0 {
-                        first_at_front = true;
+    LOCAL_ARGUMENT_COPIES.with(|cell| {
+        let mut copies = cell.borrow_mut();
+        let mut first_at_front = false;
+        let mut any_dead = false;
+        let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
+        let mut keep_len = 0usize;
+        for (idx, weak) in copies.iter().enumerate() {
+            match weak.upgrade() {
+                Some(s) => {
+                    let id = s.id();
+                    if id == first_id {
+                        if idx == 0 {
+                            first_at_front = true;
+                        }
+                    } else {
+                        if keep_len + 1 < crate::indirect::batch::SOURCES {
+                            keep_indices[keep_len] = idx;
+                            keep_len += 1;
+                        }
+                        out.push((id, s.buffer.clone(), s.uav_capable()));
                     }
-                } else {
-                    if keep_len + 1 < crate::indirect::batch::SOURCES {
-                        keep_indices[keep_len] = idx;
-                        keep_len += 1;
-                    }
-                    out.push((id, s.buffer.clone(), s.uav_capable()));
                 }
+                None => any_dead = true,
             }
-            None => any_dead = true,
         }
-    }
-    if !first_at_front || any_dead {
-        let mut next = Vec::with_capacity(keep_len + 1);
-        next.push(std::sync::Arc::downgrade(first));
-        for &idx in &keep_indices[..keep_len] {
-            next.push(copies[idx].clone());
+        if !first_at_front || any_dead {
+            let mut next = Vec::with_capacity(keep_len + 1);
+            next.push(std::sync::Arc::downgrade(first));
+            for &idx in &keep_indices[..keep_len] {
+                next.push(copies[idx].clone());
+            }
+            *copies = next;
         }
-        *copies = next;
+    });
+    if out.len() + 1 < crate::indirect::batch::SOURCES {
+        let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_at_front = false;
+        let mut any_dead = false;
+        let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
+        let mut keep_len = 0usize;
+        for (idx, weak) in copies.iter().enumerate() {
+            match weak.upgrade() {
+                Some(s) => {
+                    let id = s.id();
+                    if id == first_id {
+                        if idx == 0 {
+                            first_at_front = true;
+                        }
+                    } else {
+                        if keep_len + 1 < crate::indirect::batch::SOURCES {
+                            keep_indices[keep_len] = idx;
+                            keep_len += 1;
+                        }
+                        if out.len() + 1 < crate::indirect::batch::SOURCES
+                            && !out.iter().any(|r| r.0 == id)
+                        {
+                            out.push((id, s.buffer.clone(), s.uav_capable()));
+                        }
+                    }
+                }
+                None => any_dead = true,
+            }
+        }
+        if !first_at_front || any_dead {
+            let mut next = Vec::with_capacity(keep_len + 1);
+            next.push(std::sync::Arc::downgrade(first));
+            for &idx in &keep_indices[..keep_len] {
+                next.push(copies[idx].clone());
+            }
+            *copies = next;
+        }
     }
     out
 }
@@ -789,7 +849,6 @@ pub(crate) struct State {
     dispatch_run: Option<crate::indirect::DispatchRun>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
-    #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
@@ -1205,6 +1264,11 @@ impl BufferSweep {
         }
     }
 
+    pub(crate) fn clear_slot(&mut self, slot: u32) {
+        self.parts.set(slot, None);
+        self.set_key(slot, 0);
+    }
+
     fn spans(&mut self) -> (crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) {
         self.parts.spans()
     }
@@ -1589,6 +1653,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in host.take_pending_sweep_clears() {
+        if host.is_unmade(slot) {
+            kept.clear_slot(slot);
+        }
+    }
     let changed = host.buffer_changes();
     let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
     let slots = if all {
@@ -2563,7 +2632,9 @@ impl State {
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
-                list.twin_use(self.depth as This, false, true);
+                // Read-only DSVs (`DEPTH_READ`, all planes read-only) only test
+                // depth and never dirty the colour twin.
+                list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
                 crate::list::ensure_state(list, self.depth as This, depth_target_state);
             }
             if cache {
@@ -2699,6 +2770,7 @@ impl State {
             self.host_pipeline_bakes = has_bake;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, pso, &p.root);
+            list.time_pipeline(&p.name);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -2774,8 +2846,7 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                #[cfg(feature = "diagnostics")]
-                {
+                if crate::host::dred_on() || crate::host::dred_light() {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -3162,7 +3233,28 @@ impl State {
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
-        if crate::host::aside::on() {
+        if crate::host::refresh_order::enabled() {
+            if crate::host::aside::on() {
+                let heap_id = heap.id;
+                // Run the scan on the background `aside` thread and hand the
+                // finished ranges into `refresh_order` so the first submission
+                // after completion picks them up non-blockingly, while `list`
+                // still awaits completion on its own recording thread at close.
+                list.refreshes_coming(move || {
+                    let found = crate::descriptor::with_heap(heap_id, |heap| {
+                        heap.host()
+                            .filter(|h| !per_heap || h.strides_gpu() == Some(gpu))
+                            .map(|h| heap_buffer_pass(heap, h, frame))
+                    })
+                        .flatten()
+                        .unwrap_or_default();
+                    crate::host::refresh_order::enqueue_ready(found);
+                    Vec::new()
+                });
+            } else {
+                crate::host::refresh_order::enqueue_ready(heap_buffer_pass(heap, host, frame));
+            }
+        } else if crate::host::aside::on() {
             let heap_id = heap.id;
             list.refreshes_coming(move || {
                 crate::descriptor::with_heap(heap_id, |heap| {
@@ -3238,10 +3330,14 @@ impl State {
         };
         let bake = bake && left > 0;
         if bake && bake_exact() {
-            // Ensure any async ahead-uploads (`VESPER_UPLOAD_AHEAD=1`) have
-            // finished and flipped their host slots before `PS_BakeDecorations`
-            // samples character skin/decoration inputs.
+            // Ensure title descriptor copies are synced, any async ahead-uploads
+            // (`VESPER_UPLOAD_AHEAD=1`) have finished, and ready slot flips are
+            // flushed before `PS_BakeDecorations` samples character skin/decoration
+            // inputs.
+            crate::descriptor::sync_heaps();
             crate::texture::ahead::wait_all();
+            host.texture_views_remade();
+            host.texture_slots_flip();
         }
         // Note: do NOT skip subsequent bakes in the same frame via `BAKE_SERVED`
         // alone, because aliased virtual-address writes (`blocks_shown_elsewhere`)
@@ -3430,15 +3526,25 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
+        let _order_guard = crate::texture::submit_order::enter_pass(baking);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
-        // (Those that are due later after all that are due.)
         let on_time = due.len();
+        // During a bake, prioritize freshly remapped (`frame+1`) and `recheck`
+        // slots *ahead* of stale streaming backlog so the bake budget reaches
+        // character skin/tattoo inputs before timing out.
+        let mut ahead_count = 0usize;
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let mut prioritized: Vec<(u32, u64)> = ahead
+                .into_iter()
+                .filter(|(index, _)| !known.contains(index))
+                .collect();
+            ahead_count = prioritized.len();
+            prioritized.extend(due);
+            due = prioritized;
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -3505,10 +3611,11 @@ impl State {
             std::time::Duration::from_millis(crate::live_controls::tex_stage_ms())
         };
         let catchup = crate::live_controls::tex_catchup();
-        let (per_frame, span) = if !bench_loading && catchup && on_time >= 1024 && !critical {
+        let full_catchup = !room && catchup_when_full() && on_time >= 512;
+        let (per_frame, span) = if !bench_loading && catchup && (on_time >= 1024 || full_catchup) && !critical {
             (
                 per_frame.saturating_add(per_frame / 2),
-                span.saturating_add(span / 2).min(std::time::Duration::from_millis(10)),
+                span.saturating_add(span / 2).min(std::time::Duration::from_millis(if full_catchup { 12 } else { 10 })),
             )
         } else {
             (per_frame, span)
@@ -3545,7 +3652,7 @@ impl State {
                 served = false;
                 break;
             }
-            let early_bake_look = baking && pos >= on_time;
+            let early_bake_look = baking && pos < ahead_count;
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -3574,19 +3681,47 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    // When a bake pulls a recheck slot ahead of its scheduled
-                    // due frame and it has not changed yet, preserve its
-                    // existing schedule/look count so multi-bake frames never
-                    // prematurely exhaust `RECHECK_FRAMES`.
-                    if !early_bake_look {
-                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                            Some(wait) => {
-                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // During a bake, never skip a slot that is still pointing
+                    // at a placeholder (`!texture_slot_made_from`): if its host
+                    // texture already holds texels, mirror it immediately; else
+                    // fall through so it uploads right now.
+                    let needs_bake_upload = if baking
+                        && let Some(handle) = heap.handle(index)
+                        && !host.texture_slot_made_from(index, handle)
+                    {
+                        let ready = match crate::descriptor::view(handle) {
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                let first = crate::resource::first_mip(&desc);
+                                crate::resource::placed_known(address, &resource)
+                                    .is_some_and(|tex| crate::resource::has_held_texels(tex, first))
                             }
-                            None => host.texture_slot_done(index, write, None),
+                            _ => true,
+                        };
+                        if ready {
+                            let _ = host.mirror(index, handle, true);
+                            false
+                        } else {
+                            true
                         }
+                    } else {
+                        false
+                    };
+                    if !needs_bake_upload {
+                        // When a bake pulls a recheck slot ahead of its scheduled
+                        // due frame and it has not changed yet, preserve its
+                        // existing schedule/look count so multi-bake frames never
+                        // prematurely exhaust `RECHECK_FRAMES`.
+                        if !early_bake_look {
+                            match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                                Some(wait) => {
+                                    host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                                }
+                                None => host.texture_slot_done(index, write, None),
+                            }
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3665,31 +3800,44 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VESPER_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut used_first_upload_reserve = false;
             if !room && !baking {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
-                    refused += 1;
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                    let est_bytes = there.unwrap_or(64 << 10).max(64 << 10);
+                    let admitted = allow_first_upload_reserve(
+                        est_bytes,
+                        crate::host::now_ms(),
+                        crate::host::host().and_then(|h| h.video_memory()),
+                    );
+                    if admitted {
+                        used_first_upload_reserve = true;
+                    } else {
+                        refused += 1;
+                        if full_card_pass() {
+                            // Held back for the frames of about four seconds
+                            // (`most`), or until the card has room; the pass
+                            // goes on, within a count that bounds one pass.
+                            host.texture_slot_held(index, write, frame + most);
+                            if refused > 1024 {
+                                break;
+                            }
+                        } else if refused > 256 {
                             break;
                         }
-                    } else if refused > 256 {
-                        break;
+                        continue;
                     }
-                    continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if !used_first_upload_reserve {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // (`VESPER_RESIDENCY=1`: no new host texture or staging while
@@ -3782,9 +3930,7 @@ impl State {
                 if let Some(handle) = heap.handle(index) {
                     host.texture_slot_show_ahead(job, index, handle);
                 }
-                if let Taken::New(job) = ahead {
-                    crate::texture::ahead::send(job);
-                }
+                job.on_empty(move || crate::descriptor::host::requeue_slot_now(index));
             }
             let late = late && ahead.is_none();
             if let Some(view) = &view
@@ -3899,8 +4045,29 @@ impl State {
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    if let Some(ahead) = &ahead {
+                        use crate::texture::ahead::Taken;
+                        let (Taken::New(job) | Taken::Known(job)) = ahead;
+                        let job_clone = job.clone();
+                        job.then(move || {
+                            let (fp, is_zero) = job_clone.detiled_fingerprint();
+                            let guard_zero = crate::texture::guard_zero_flips();
+                            if (fp != 0 && fp != print) || (guard_zero && is_zero) {
+                                let fast_due = (guard_zero && is_zero).then(|| crate::frame::current() + 4);
+                                crate::descriptor::host::update_recheck_print(
+                                    index,
+                                    write,
+                                    if fp != 0 { fp } else { print },
+                                    fast_due,
+                                );
+                            }
+                        });
+                    }
                 }
                 None => host.texture_slot_done(index, write, again),
+            }
+            if let Some(crate::texture::ahead::Taken::New(job)) = &ahead {
+                crate::texture::ahead::send(job);
             }
         }
         if baking && served {
@@ -4024,6 +4191,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.ran_dispatch(p.pso.as_raw() as usize, &p.name, [x, y, z], &self.user);
         self.buffers_written();
         if crate::indirect::dispatch_runs_mode() < 2 {
             self.dispatch_runs_close();
@@ -4085,6 +4253,7 @@ impl State {
                     targets.push((kind, image, [d.Width as u32, d.Height]));
                 }
                 if !targets.is_empty() {
+                    list.time_tag("hdr_scrub");
                     let pre = D3D12_GLOBAL_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -4541,34 +4710,46 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = p {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
-                    }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     let count = x.min(65_535);
-                    let dispatched = match (launch, plain) {
-                        (None, _) | (Some(_), Some(_)) => {
-                            // SAFETY: an open list with `plain` (or the plain mesh
-                            // pipeline) and everything set by `prepare_with_pso`.
-                            unsafe { l6.DispatchMesh(count, 1, 1) };
-                            true
+                    let dispatched = if count == 0 {
+                        false
+                    } else {
+                        match (launch, plain) {
+                            (None, _) | (Some(_), Some(_)) => {
+                                // SAFETY: an open list with `plain` (or the plain mesh
+                                // pipeline) and everything set by `prepare_with_pso`.
+                                unsafe { l6.DispatchMesh(count, 1, 1) };
+                                true
+                            }
+                            (Some(launch), None) if crate::indirect::launch::now() => {
+                                let ok = crate::indirect::launch::record(
+                                    list,
+                                    launch.roots,
+                                    crate::indirect::launch::Launch::Direct(count),
+                                );
+                                self.host_root_params.invalidate_slots(false, &launch.roots);
+                                ok
+                            }
+                            (Some(_), None) => false,
                         }
-                        (Some(launch), None) if crate::indirect::launch::now() => {
-                            let ok = crate::indirect::launch::record(
-                                list,
-                                launch.roots,
-                                crate::indirect::launch::Launch::Direct(count),
-                            );
-                            self.host_root_params.invalidate_slots(false, &launch.roots);
-                            ok
-                        }
-                        (Some(_), None) => false,
                     };
+                    if dispatched
+                        && let Some(p) = p
+                    {
+                        list.ran_indirect(
+                            p.pso.as_raw() as usize,
+                            &p.name,
+                            crate::host::indirects::DIRECT,
+                            count,
+                            0,
+                            &self.user,
+                        );
+                    }
                     self.drew(list, p);
                     self.mesh_scissor(list, false);
                     if dispatched {
@@ -5420,7 +5601,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.buffers_written();
         }
         if let Some(p) = p {
             if p.stages.iter().any(|s| s.shader.is_exposure)
@@ -5458,6 +5639,9 @@ impl State {
         let Some(p) = self.pending.take() else { return };
         if p.count == 0 {
             return;
+        }
+        if let Some(note) = p.note {
+            list.ran_indirect(note.pipeline, &note.name, note.kind, p.count, note.arg_addr, &note.user);
         }
         // SAFETY: an open list with everything set (the state of the run's
         // first call, unchanged since); the scratch buffer is live.
@@ -5618,6 +5802,10 @@ impl State {
             && crate::indirect::launch::now()
         {
             let offset = args.offset(arguments);
+            if stride < 12 || args.left(arguments) < 12 {
+                why("a mesh record shorter than 12 bytes");
+                return false;
+            }
             if !offset.is_multiple_of(4) {
                 why("a mesh record not 4-byte aligned");
                 return false;
@@ -5626,7 +5814,7 @@ impl State {
             self.dispatch_runs_close();
             if p.stages.iter().any(|stage| stage.translated().stores) {
                 self.window = None;
-                self.batch = None;
+                self.buffers_written();
             }
             args.refresh(list, arguments, len);
             if !self.prepare_with(list, p, false, true) {
@@ -5635,8 +5823,6 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
-            #[cfg(feature = "diagnostics")]
-            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
             let record = args.gpu(arguments);
             list.keep(&args.buffer);
             self.mesh_scissor(list, true);
@@ -5652,6 +5838,14 @@ impl State {
                 why("no budget for the launch");
                 return false;
             }
+            list.ran_indirect(
+                p.pso.as_raw() as usize,
+                &p.name,
+                crate::host::indirects::LAUNCHED,
+                max,
+                arguments,
+                &self.user,
+            );
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -5702,6 +5896,7 @@ impl State {
                 self.window = None;
             }
             let dispatch_run = if !alone
+                && batches() < 2
                 && kind == DISPATCH
                 && max == 1
                 && count.is_none()
@@ -5852,8 +6047,6 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
-        #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
@@ -5884,17 +6077,26 @@ impl State {
                 return true;
             }
             self.flush_indirect(list);
+            let note = (crate::host::dred_on() || crate::host::dred_light()).then(|| PendingNote {
+                pipeline: p.pso.as_raw() as usize,
+                name: p.name.clone(),
+                kind,
+                arg_addr: arguments,
+                user: self.user.clone(),
+            });
             self.pending = Some(Pending {
                 scratch: bounded.clone(),
                 signature: signature.clone(),
                 first: at,
                 step: merge_step as u32,
                 count: 1,
+                note,
             });
             self.drew(list, Some(p));
             return true;
         }
         self.flush_indirect(list);
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, arguments, &self.user);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6509,6 +6711,80 @@ fn look_ms() -> Option<u64> {
     })
 }
 
+/// Per-5-second rolling VRAM headroom strictly for brand-new (never-uploaded)
+/// textures when VRAM sits above the soft line (`VESPER_TEXTURE_FIRST_UPLOAD_MB`,
+/// default `0` off so the configured VRAM soft line stays balanced; opt-in on
+/// tight VRAM cards). Bounded by a hard 94% VRAM ceiling so WDDM eviction never
+/// thrashes.
+fn first_upload_reserve_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VESPER_TEXTURE_FIRST_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Whether texture pass catchup stays active while VRAM is at the soft line
+/// (`VESPER_TEXTURE_CATCHUP_FULL=1` enables; off by default so full-card frames
+/// do not inflate upload traffic or working set).
+fn catchup_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_TEXTURE_CATCHUP_FULL").is_some_and(|v| v == "1"))
+}
+
+struct FirstUploadWindow {
+    window_start_ms: u64,
+    spent_bytes: u64,
+}
+
+impl FirstUploadWindow {
+    const WINDOW_MS: u64 = 5_000;
+    const HARD_VRAM_PCT: u64 = 94;
+
+    const fn new() -> Self {
+        Self {
+            window_start_ms: 0,
+            spent_bytes: 0,
+        }
+    }
+
+    fn try_admit(&mut self, bytes: u64, now_ms: u64, limit_bytes: u64, vram: Option<[u64; 4]>) -> bool {
+        if limit_bytes == 0 {
+            return false;
+        }
+        if let Some([budget, used, ..]) = vram
+            && budget > 0
+            && used.saturating_add(bytes) > budget / 100 * Self::HARD_VRAM_PCT
+        {
+            return false;
+        }
+        if self.window_start_ms == 0 || now_ms.saturating_sub(self.window_start_ms) >= Self::WINDOW_MS {
+            self.window_start_ms = now_ms.max(1);
+            self.spent_bytes = 0;
+        }
+        if self.spent_bytes.saturating_add(bytes) > limit_bytes {
+            return false;
+        }
+        self.spent_bytes = self.spent_bytes.saturating_add(bytes);
+        true
+    }
+}
+
+fn allow_first_upload_reserve(bytes: u64, now_ms: u64, vram: Option<[u64; 4]>) -> bool {
+    let limit = first_upload_reserve_bytes();
+    if limit == 0 {
+        return false;
+    }
+    static WINDOW: std::sync::Mutex<FirstUploadWindow> = std::sync::Mutex::new(FirstUploadWindow::new());
+    WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_admit(bytes, now_ms, limit, vram)
+}
+
 /// The milliseconds of a frame lately (a mean over the last frames), from
 /// the pass's frame number and clock.
 fn frame_ms(frame: u64, now: u64) -> u64 {
@@ -6616,6 +6892,7 @@ mod record_hash_tests {
             first: 0,
             step: 16,
             count: 3,
+            note: None,
         });
         let before = super::DRAWN.load(std::sync::atomic::Ordering::Relaxed);
         s.flush_indirect(&list);
@@ -6643,5 +6920,21 @@ mod record_hash_tests {
         cache.clear_all();
         assert!(cache.changed(false, 2, super::ROOT_TABLE, 0x2000));
         assert!(cache.changed(true, 2, super::ROOT_TABLE, 0x2000));
+    }
+
+    #[test]
+    fn first_upload_reserve_bounds_window_and_respects_vram_ceiling() {
+        let mut w = super::FirstUploadWindow::new();
+        let limit = 16 << 20;
+        let vram_ok = Some([16_000 << 20, 14_400 << 20, 0, 0]); // 90% < 94%
+        let vram_crit = Some([16_000 << 20, 15_200 << 20, 0, 0]); // 95% > 94%
+
+        assert!(!w.try_admit(4 << 20, 1000, 0, vram_ok));
+        assert!(!w.try_admit(4 << 20, 1000, limit, vram_crit));
+        assert!(w.try_admit(10 << 20, 1000, limit, vram_ok));
+        assert!(w.try_admit(6 << 20, 2000, limit, vram_ok));
+        assert!(!w.try_admit(1 << 20, 3000, limit, vram_ok), "exceeds 5s window");
+        // After 5 seconds, window resets cleanly.
+        assert!(w.try_admit(8 << 20, 6001, limit, vram_ok));
     }
 }

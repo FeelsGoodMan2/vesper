@@ -3,11 +3,41 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::Mutex;
+
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use crate::object::This;
+
+/// Live upscaler telemetry reported by the host FidelityFX HLE provider for
+/// the in-game HUD (`Basic` & `Advanced` modes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FsrStatus {
+    pub active: bool,
+    pub provider: String,
+    pub preset: String,
+    pub render_size: [u32; 2],
+    pub output_size: [u32; 2],
+}
+
+static FSR_STATUS: Mutex<Option<FsrStatus>> = Mutex::new(None);
+
+/// Publish the active host upscaler status for the HUD overlay.
+pub fn set_fsr_status(status: FsrStatus) {
+    let mut guard = FSR_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(status);
+}
+
+/// Snapshot the latest host upscaler status, if active.
+pub fn fsr_status() -> Option<FsrStatus> {
+    FSR_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|s| s.active)
+}
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {

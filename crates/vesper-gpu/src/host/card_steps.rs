@@ -672,7 +672,10 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let constants = source
+        | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -927,6 +930,39 @@ impl Taken {
     }
 }
 
+/// Whether card steps refuse submissions where a `Step::Placed` reads
+/// flight-written memory on the CPU or a CPU step reads a `Step::Placed`
+/// destination before landing (`VESPER_PLACED_SOURCE_GUARD=0` disables; on by default).
+fn placed_source_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_PLACED_SOURCE_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// True if any placed buffer copy in `runs` reads flight-written memory on the
+/// CPU (`place::Waits::Yes`), which `card_steps` cannot move onto the card.
+fn placed_source_written(written: &[(usize, usize)], runs: &[&HostList]) -> bool {
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
+            Step::Placed(p) => matches!(p.waits(written), place::Waits::Yes),
+            _ => false,
+        })
+    })
+}
+
+/// Pure helper mirroring [`Host::card_steps`]'s placed-copy refusal decision.
+fn placed_blocks_card_steps(guard_on: bool, source_written: bool, read_on_cpu: bool) -> Option<&'static str> {
+    if !guard_on {
+        return None;
+    }
+    if source_written {
+        return Some("a placed copy reads flight-written memory on the CPU");
+    }
+    if read_on_cpu {
+        return Some("a CPU step reads a placed copy destination before landing");
+    }
+    None
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -946,9 +982,16 @@ impl Host {
         let looked = crate::timeline::span("steps on the card: whether in the way");
         blocked_by(&written, runs, false)?;
         let read = copied_read(&copies, runs);
+        let placed_refused = placed_blocks_card_steps(
+            placed_source_guard(),
+            placed_source_written(&written, runs),
+            place::read_by(runs, &written),
+        );
         looked.end();
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
+        } else if let Some(why) = placed_refused {
+            Err(why)
         } else {
             self.take_steps(&written, runs)
         };
@@ -1786,5 +1829,14 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn placed_source_guard_refuses_cpu_hazards() {
+        assert_eq!(placed_blocks_card_steps(true, false, false), None);
+        assert!(placed_blocks_card_steps(true, true, false).is_some());
+        assert!(placed_blocks_card_steps(true, false, true).is_some());
+        assert!(placed_blocks_card_steps(true, true, true).is_some());
+        assert_eq!(placed_blocks_card_steps(false, true, true), None);
     }
 }

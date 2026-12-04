@@ -10,13 +10,143 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
+};
+use windows_sys::Win32::UI::Input::{self as raw_in};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
+
+static RAW_INPUT_READY: AtomicBool = AtomicBool::new(false);
+static RAW_SINK_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Returns true once the dedicated Win32 Raw Input mouse sink is registered.
+pub(crate) fn raw_input_ready() -> bool {
+    RAW_INPUT_READY.load(Ordering::Acquire)
+}
+
+/// Atomically drains accumulated relative mouse counts from `WM_INPUT`.
+pub(crate) fn take_raw_mouse_delta() -> (i32, i32) {
+    vesper_gpu::live_controls::take_raw_mouse_delta()
+}
+
+/// Starts a single dedicated `HWND_MESSAGE` Raw Input (`RIDEV_INPUTSINK`) thread
+/// so hardware relative mouse motion is captured at native polling rate regardless
+/// of whether the host GPU window or a title window owns the visible HWND.
+pub(crate) fn ensure_raw_input_sink() {
+    RAW_SINK_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("vesper-raw-mouse".into())
+            .spawn(run_raw_mouse_sink);
+    });
+}
+
+fn foreground_belongs_to_process() -> bool {
+    let mut pid = 0u32;
+    // SAFETY: plain foreground window & PID queries.
+    unsafe {
+        let fg = wm::GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        wm::GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+extern "system" fn raw_sink_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == wm::WM_INPUT
+        && vesper_gpu::live_controls::cursor_locked()
+        && !vesper_gpu::live_controls::menu_open()
+        && foreground_belongs_to_process()
+    {
+        let mut raw = raw_in::RAWINPUT::default();
+        let mut size = size_of::<raw_in::RAWINPUT>() as u32;
+        // SAFETY: `lparam` is a valid `HRAWINPUT` for this message; buffer fits `RAWINPUT`.
+        let got = unsafe {
+            raw_in::GetRawInputData(
+                lparam as raw_in::HRAWINPUT,
+                raw_in::RID_INPUT,
+                (&mut raw as *mut raw_in::RAWINPUT).cast::<c_void>(),
+                &mut size,
+                size_of::<raw_in::RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got != u32::MAX && raw.header.dwType == raw_in::RIM_TYPEMOUSE {
+            // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union field.
+            let mouse = unsafe { raw.data.mouse };
+            if (mouse.usFlags & raw_in::MOUSE_MOVE_ABSOLUTE) == 0 {
+                vesper_gpu::live_controls::push_raw_mouse_delta(mouse.lLastX, mouse.lLastY);
+            }
+        }
+    }
+    // SAFETY: default procedure for our private message-only window.
+    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn run_raw_mouse_sink() {
+    const CLASS: PCWSTR = w!("VesperRawMouseSink");
+    // SAFETY: creates a private message-only window owned by this thread and
+    // registers it for hardware mouse Raw Input.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let wc = wm::WNDCLASSW {
+            lpfnWndProc: Some(raw_sink_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..std::mem::zeroed()
+        };
+        wm::RegisterClassW(&wc);
+        let hwnd = wm::CreateWindowExW(
+            0,
+            CLASS,
+            w!(""),
+            0,
+            0,
+            0,
+            0,
+            0,
+            wm::HWND_MESSAGE,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            tracing::warn!("raw mouse sink: failed to create HWND_MESSAGE");
+            return;
+        }
+        let rid = raw_in::RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: raw_in::RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if raw_in::RegisterRawInputDevices(&rid, 1, size_of::<raw_in::RAWINPUTDEVICE>() as u32)
+            == 0
+        {
+            tracing::warn!("raw mouse sink: RegisterRawInputDevices failed");
+            wm::DestroyWindow(hwnd);
+            return;
+        }
+        RAW_INPUT_READY.store(true, Ordering::Release);
+        tracing::info!("raw mouse sink active (HWND_MESSAGE + RIDEV_INPUTSINK)");
+        let mut msg = std::mem::zeroed::<wm::MSG>();
+        while wm::GetMessageW(&mut msg, hwnd, 0, 0) > 0 {
+            wm::TranslateMessage(&msg);
+            wm::DispatchMessageW(&msg);
+        }
+    }
+}
 
 use crate::{HleModule, hle_export};
 
@@ -307,6 +437,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_KILLFOCUS {
+        super::gameinput::unlock_cursor();
+        // SAFETY: release any active cursor confinement when window loses focus.
+        unsafe { wm::ClipCursor(std::ptr::null()) };
+        let _ = take_raw_mouse_delta();
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

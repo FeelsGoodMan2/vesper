@@ -643,6 +643,45 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether sampled textures (`fills(desc)`) are created in their typeless
+/// family format so same-family SRV casts (`_SRGB` <-> `_UNORM`, `BC4`/`BC5`
+/// `SNORM` <-> `UNORM`, etc.) are preserved verbatim instead of overwritten
+/// to the creation format (`VESPER_TYPELESS_TEXTURES=0` disables).
+pub(crate) fn typeless_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_TYPELESS_TEXTURES").is_none_or(|v| v != "0"))
+}
+
+/// Maps any DXGI typeless format to a canonical typed format in the exact same
+/// family for `GetCopyableFootprints` / `CopyTextureRegion` placed footprints.
+pub(crate) fn typed_copy_format(format: u32) -> u32 {
+    match format {
+        1 => 2,   // R32G32B32A32_TYPELESS -> FLOAT
+        5 => 6,   // R32G32B32_TYPELESS -> FLOAT
+        9 => 10,  // R16G16B16A16_TYPELESS -> FLOAT
+        15 => 16, // R32G32_TYPELESS -> FLOAT
+        19 => 20, // R32G8X24_TYPELESS -> D32_FLOAT_S8X24_UINT
+        23 => 24, // R10G10B10A2_TYPELESS -> UNORM
+        27 => 28, // R8G8B8A8_TYPELESS -> UNORM
+        33 => 34, // R16G16_TYPELESS -> FLOAT
+        39 => 41, // R32_TYPELESS -> FLOAT
+        44 => 45, // R24G8_TYPELESS -> D24_UNORM_S8_UINT
+        48 => 49, // R8G8_TYPELESS -> UNORM
+        53 => 54, // R16_TYPELESS -> FLOAT
+        60 => 61, // R8_TYPELESS -> UNORM
+        70 => 71, // BC1_TYPELESS -> UNORM
+        73 => 74, // BC2_TYPELESS -> UNORM
+        76 => 77, // BC3_TYPELESS -> UNORM
+        79 => 80, // BC4_TYPELESS -> UNORM
+        82 => 83, // BC5_TYPELESS -> UNORM
+        90 => 87, // B8G8R8A8_TYPELESS -> UNORM
+        92 => 88, // B8G8R8X8_TYPELESS -> UNORM
+        94 => 95, // BC6H_TYPELESS -> UF16
+        97 => 98, // BC7_TYPELESS -> UNORM
+        other => other,
+    }
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -1196,6 +1235,8 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// Lowest title mip level populated by a verified detiled upload (`u32::MAX`: none yet).
+    pub(crate) populated_from: std::sync::atomic::AtomicU32,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// Made whole from the store (`crate::texstore`): its levels below the
@@ -1398,11 +1439,14 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
     KNOWN.with(|known| {
-        *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
-            let whole = placed_bytes(desc)?;
+        *known.borrow_mut().entry((key, first)).or_insert_with(|| {
+            let whole = placed_bytes(&key)?;
             // SAFETY: 56 bytes in the description's layout.
-            let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
                 return Some(whole);
             };
@@ -2818,12 +2862,15 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Immediately evicts host texture copies whose backing title-memory address
-/// lies inside a freshly unmapped/freed interval in `ranges` (sorted, disjoint
-/// `[start, end)`), once confirmed uncommitted by `VirtualQuery` off-lock.
+/// Evicts host texture copies whose backing title-memory address lies inside a
+/// freshly unmapped/freed interval in `ranges` (sorted, disjoint `[start, end)`),
+/// once confirmed uncommitted by `VirtualQuery` off-lock and past a brief idle
+/// guard so concurrent `host_resource` callers can never race eviction.
 #[cfg(windows)]
 pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
     use std::sync::atomic::Ordering::Relaxed;
+    const UNMAPPED_EVICT_IDLE_MS: u64 = 0;
+    const UNMAPPED_EVICT_IDLE_FRAMES: u64 = 0;
     if ranges.is_empty() {
         return;
     }
@@ -2839,11 +2886,8 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             // SAFETY: `all` holds the walk lock; `Drop for Resource` removes `at` before freeing.
             let r = unsafe { &*(at as *const Resource) };
             let data = r.data() as usize;
-            if data == 0
-                || r.host.used.load(Relaxed) == 0
-                || !fills(&r.desc)
-                || crate::texture::host_wrote(at)
-            {
+            let used = r.host.used.load(Relaxed);
+            if data == 0 || used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
                 continue;
             }
             if crate::watch::range_overlaps_sorted(ranges, data as u64, (data as u64).saturating_add(1)) {
@@ -2875,7 +2919,13 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
         {
             let mut all = walked();
             for &(at, data) in chunk {
-                if let Some(host) = try_evict_locked(&mut all, at, Some(data), 0, 0) {
+                if let Some(host) = try_evict_locked(
+                    &mut all,
+                    at,
+                    Some(data),
+                    UNMAPPED_EVICT_IDLE_MS,
+                    UNMAPPED_EVICT_IDLE_FRAMES,
+                ) {
                     let backing = host.backing_bytes();
                     KINDS[2].fetch_add(1, Relaxed);
                     KINDS[3].fetch_add(backing, Relaxed);
@@ -3095,6 +3145,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            populated_from: std::sync::atomic::AtomicU32::new(u32::MAX),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -3124,6 +3175,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            populated_from: std::sync::atomic::AtomicU32::new(u32::MAX),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -3333,6 +3385,18 @@ fn host_texture_as(
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
     }
+    // Sampled textures filled by the title are created in their typeless
+    // family format so same-family SRV casts (`_SRGB` <-> `_UNORM`, `BC4`/`BC5`
+    // `SNORM` <-> `UNORM`) bind with the exact format the shader expects.
+    if typeless_textures()
+        && fills(desc)
+        && d.flags & (TARGET | DEPTH | UNORDERED | DENY_SHADER_RESOURCE) == 0
+    {
+        let fam = family(d.format);
+        if fam != d.format && family(fam + 1) == fam {
+            d.format = fam;
+        }
+    }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -3452,6 +3516,13 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        if !reserved && (d.flags & (1 | 2)) != 0 {
+            crate::host::set_residency_priority(
+                &host.device,
+                t,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
+        }
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
@@ -3852,21 +3923,28 @@ pub(crate) extern "system" fn create_at_address(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+#[cfg(windows)]
+static PLACED_TEXTURES_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn placed_textures_count() -> u64 {
+    PLACED_TEXTURES_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`].
-#[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3937,9 +4015,9 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 }
 
 /// Whether `this`'s current host copy holds real detiled texels covering mip
-/// level `first` (non-empty `holds` for regular copies, or `first_shown <= first`
-/// for tiled on-demand copies). Prevents mip-upgrade slot flips from switching
-/// away from a valid coarser mip to an empty/zeroed/skipped mip-0 upload.
+/// level `first` (`populated_from <= first` for regular copies, or
+/// `first_shown <= first` for tiled on-demand copies). Prevents slot flips
+/// from switching onto an unpopulated or skipped upload.
 #[cfg(windows)]
 pub(crate) fn has_held_texels(this: This, first: u32) -> bool {
     let Some(copy) = made_copy(this) else {
@@ -3951,10 +4029,12 @@ pub(crate) fn has_held_texels(this: This, first: u32) -> bool {
     if let Some(tiled) = &copy.tiled {
         return tiled.first_shown().is_some_and(|shown| shown <= first);
     }
-    copy.holds
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|(from, _)| from <= first)
+    copy.populated_from.load(std::sync::atomic::Ordering::Acquire) <= first
+        || copy
+            .holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|(from, _)| from <= first)
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -3968,6 +4048,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VESPER_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VESPER_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -3977,7 +4058,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`). Gated to diagnostics builds so
+    // release runs never accumulate an unbounded `BTreeSet` under a mutex.
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -4013,7 +4096,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    if map.insert((address, *desc), out as usize).is_none() {
+        PLACED_TEXTURES_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host

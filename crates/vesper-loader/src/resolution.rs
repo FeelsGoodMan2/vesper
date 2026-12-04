@@ -151,19 +151,93 @@ pub fn pool_check_code() -> Vec<u8> {
     c
 }
 
-/// Settings UI viewport load (`vmovsd xmm1, [rip+0x513f010]` reading legacy 4K
-/// dims at +0x0a94_38ec): redirect to live `(width, height)` at `SCREEN_HEIGHT - 4`
-/// (`+0x0a94_38cc`) written by `SET_SCREEN_SIZE` so Settings panels scale cleanly
-/// at 2560x1440 / 1920x1080.
-pub const UI_VIEWPORT_LOAD: Site = Site {
-    at: 0x0580_48d4,
-    what: "settings UI viewport size load",
-    bytes: &[0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
+/// Legacy UI layout resolution authored by the title's UI assets.
+///
+/// On non-4K outputs (`2560x1440`, `1920x1080`, etc.), enabling the title's
+/// built-in legacy-UI flag (`settings + 0x1E8 = 1`) with a `3840x2160` layout
+/// size (`+0x1EC/+0x1F0`) makes the title lay out Pause, Settings, HUD, and
+/// Map on their native `3840x2160` coordinates and scale them cleanly onto the
+/// `VESPER_OUTPUT` targets without 1.5x/2x clipping or pane overlap.
+pub const LEGACY_UI_WIDTH: u32 = 3840;
+pub const LEGACY_UI_HEIGHT: u32 = 2160;
+
+/// Settings collection copy tail (`+0x01d7_0b98`, 11 bytes):
+/// `vmovups [rsi+0x638], ymm0 ; vzeroupper`. Every settings store flows through
+/// `+0x01d7_0750` (video block starts at `+0x450`, so `+0x638` is the legacy UI
+/// flag `+0x1E8`, `+0x63C/+0x640` is legacy UI W/H `+0x1EC/+0x1F0`, and
+/// `+0x654/+0x658` is output W/H `+0x204/+0x208`).
+pub const SETTINGS_COPY: Site = Site {
+    at: 0x01d7_0b98,
+    what: "video settings legacy-UI layout hook",
+    bytes: &[
+        0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00, // vmovups [rsi+0x638], ymm0
+        0xc5, 0xf8, 0x77,                               // vzeroupper
+    ],
 };
 
-pub fn ui_viewport_code() -> Vec<u8> {
-    let mut c = UI_VIEWPORT_LOAD.bytes[..4].to_vec();
-    c.extend(rel(SCREEN_HEIGHT - 4, UI_VIEWPORT_LOAD.at + 8));
+/// Verified 59-byte `int3` padding cave inside `.text` (`+0x055f_f285`) used by
+/// [`SETTINGS_COPY`] to set the legacy-UI flag, `3840x2160` layout size, and
+/// target output size before returning to `+0x01d7_0ba3`.
+pub const SETTINGS_CAVE: Site = Site {
+    at: 0x055f_f285,
+    what: "video settings legacy-UI layout cave",
+    bytes: &[0xcc; 59],
+};
+
+/// Code written into [`SETTINGS_CAVE`] for a non-4K output (`width` x `height`).
+pub fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut c = Vec::with_capacity(SETTINGS_CAVE.bytes.len());
+    c.extend_from_slice(&[0xc5, 0xfc, 0x11, 0x86, 0x38, 0x06, 0x00, 0x00]); // vmovups [rsi+0x638], ymm0
+    c.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01]);       // mov byte [rsi+0x638], 1
+    c.extend_from_slice(&[0x48, 0xb8]);                                     // mov rax, 3840x2160
+    c.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
+    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0x00, 0x00]);       // mov [rsi+0x63c], rax
+    c.extend_from_slice(&[0x48, 0xb8]);                                     // mov rax, output WxH
+    c.extend_from_slice(&pair(width, height));
+    c.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0x00, 0x00]);       // mov [rsi+0x654], rax
+    c.extend_from_slice(&[0xc5, 0xf8, 0x77]);                               // vzeroupper
+    c.push(0xe9);                                                           // jmp back to SETTINGS_COPY + 11
+    c.extend_from_slice(&rel(SETTINGS_COPY.at + SETTINGS_COPY.bytes.len(), SETTINGS_CAVE.at + c.len() + 4));
+    c
+}
+
+/// Jump written at [`SETTINGS_COPY`] targeting [`SETTINGS_CAVE`].
+pub fn settings_copy_code() -> Vec<u8> {
+    let mut c = vec![0x90; SETTINGS_COPY.bytes.len()];
+    c[0] = 0xe9;
+    c[1..5].copy_from_slice(&rel(SETTINGS_CAVE.at, SETTINGS_COPY.at + 5));
+    c
+}
+
+/// UI surface pool size (`0x4000000` = 64 MiB default on Series X, `+0x0247_ad4a`)
+/// grown to 94 MiB (`0x05e0_0000`) when legacy UI scaling is active so the pool
+/// holds two `3840x2160` legacy UI surfaces plus two `2560x1440` output targets.
+pub const UI_POOL_SIZE_BYTES: u32 = 0x05e0_0000;
+
+pub const UI_POOL_X: Site = Site {
+    at: 0x0247_ad4a,
+    what: "UI surface pool size (primary profile)",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 0x4000000
+};
+
+pub const UI_POOL_S: Site = Site {
+    at: 0x0247_ad45,
+    what: "UI surface pool size (secondary profile)",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05], // mov eax, 0x5200000
+};
+
+pub fn ui_pool_x_code() -> Vec<u8> {
+    let mut c = Vec::with_capacity(5);
+    c.push(0xb9);
+    c.extend_from_slice(&UI_POOL_SIZE_BYTES.to_le_bytes());
+    c
+}
+
+pub fn ui_pool_s_code() -> Vec<u8> {
+    let mut c = Vec::with_capacity(5);
+    c.push(0xb8);
+    c.extend_from_slice(&UI_POOL_SIZE_BYTES.to_le_bytes());
     c
 }
 
@@ -332,10 +406,17 @@ pub unsafe fn apply_output(base: usize, size: usize) {
 unsafe fn apply(base: usize, size: usize, scale_and_upscaler: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
+            // Enable the title's native legacy-UI downscaler (3840x2160 layout scaled
+            // cleanly onto `w x h`) and grow the UI surface pool to 94 MiB so two 4K
+            // legacy UI surfaces + two `w x h` targets fit without hitting the pool check.
+            asked.push((&SETTINGS_CAVE, settings_cave_code(w, h), format!("{w}x{h}")));
+            asked.push((&SETTINGS_COPY, settings_copy_code(), format!("{w}x{h}")));
+            asked.push((&UI_POOL_X, ui_pool_x_code(), format!("{w}x{h}")));
+            asked.push((&UI_POOL_S, ui_pool_s_code(), format!("{w}x{h}")));
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-            asked.push((&UI_VIEWPORT_LOAD, ui_viewport_code(), format!("{w}x{h}")));
+        } else {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         }
     }
     if scale_and_upscaler {
@@ -462,5 +543,26 @@ mod tests {
             assert!(matches!(write(place as usize, 0x1000, &far, &own_scale_code(0.5)), Patched::Failed(_)));
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn legacy_ui_scaling_sites_and_cave_encode_cleanly() {
+        let cave = settings_cave_code(2560, 1440);
+        assert!(cave.len() <= SETTINGS_CAVE.bytes.len());
+        let copy = settings_copy_code();
+        assert_eq!(copy.len(), SETTINGS_COPY.bytes.len());
+        // Jump from SETTINGS_COPY lands exactly on SETTINGS_CAVE.
+        let to_cave = i32::from_le_bytes(copy[1..5].try_into().unwrap());
+        assert_eq!((SETTINGS_COPY.at as i64 + 5) + i64::from(to_cave), SETTINGS_CAVE.at as i64);
+        // Jump from SETTINGS_CAVE returns right after SETTINGS_COPY.
+        let back = i32::from_le_bytes(cave[cave.len() - 4..].try_into().unwrap());
+        assert_eq!(
+            (SETTINGS_CAVE.at as i64 + cave.len() as i64) + i64::from(back),
+            (SETTINGS_COPY.at + SETTINGS_COPY.bytes.len()) as i64
+        );
+        assert_eq!(ui_pool_x_code(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
+        assert_eq!(ui_pool_s_code(), [0xb8, 0x00, 0x00, 0xe0, 0x05]);
+        assert_eq!(ui_pool_x_code().len(), UI_POOL_X.bytes.len());
+        assert_eq!(ui_pool_s_code().len(), UI_POOL_S.bytes.len());
     }
 }

@@ -31,6 +31,8 @@ pub mod descriptor_sites;
 pub mod frame_rate;
 #[cfg(windows)]
 pub mod loading_screen;
+pub mod mouse_look;
+pub mod pc_prompts;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;

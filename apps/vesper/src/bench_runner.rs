@@ -272,6 +272,45 @@ fn compute_shot_offsets_ms(duration_ms: u64, count: usize) -> Vec<u64> {
     out
 }
 
+/// Parses `VESPER_BENCH_BURST_CHECKPOINTS`:
+/// - `Some("all")` => empty vec (meaning all checkpoints burst)
+/// - `Some("2,4")` => `[2, 4]` (1-based shot indices)
+/// - `None` or blank => `[2, 4]` when `shots_per_scene >= 4`, else empty (all)
+fn parse_burst_checkpoints(spec: Option<&str>, shots_per_scene: usize) -> Vec<usize> {
+    if let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("all") || raw == "*" {
+            return Vec::new();
+        }
+        let parsed: Vec<usize> = raw
+            .split(',')
+            .filter_map(|part| part.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if shots_per_scene >= 4 {
+        vec![2, 4]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns true when checkpoint `shot_num` (1-based) should capture a
+/// consecutive-frame burst instead of a single frame.
+fn should_burst_checkpoint(
+    shot_num: usize,
+    shots_per_scene: usize,
+    burst_frames: usize,
+    checkpoints: &[usize],
+) -> bool {
+    if burst_frames <= 1 || shot_num == 0 || shot_num > shots_per_scene {
+        return false;
+    }
+    checkpoints.is_empty() || checkpoints.contains(&shot_num)
+}
+
 /// Spawns a lightweight background thread that advances boot/title prompts
 /// immediately once frames begin presenting, stopping as soon as 3D gameplay
 /// starts (so no time is wasted sitting idle waiting on hardcoded key timers).
@@ -366,6 +405,8 @@ struct RunnerState {
     events_path: Option<PathBuf>,
     shots_dir: Option<PathBuf>,
     shots_per_scene: usize,
+    burst_frames: usize,
+    burst_checkpoints: Vec<usize>,
     loading_shot_taken: bool,
     last_game_timer: u32,
     catalog_logged: bool,
@@ -453,6 +494,14 @@ pub fn maybe_install(base: usize, image_size: usize) {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(10)
         .min(60);
+    let burst_frames = std::env::var("VESPER_BENCH_BURST_FRAMES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 12);
+    let burst_checkpoints_env = std::env::var("VESPER_BENCH_BURST_CHECKPOINTS").ok();
+    let burst_checkpoints =
+        parse_burst_checkpoints(burst_checkpoints_env.as_deref(), shots_per_scene);
 
     let patches = config.patches.clone();
     let scene_count = config.scenes.len();
@@ -463,6 +512,8 @@ pub fn maybe_install(base: usize, image_size: usize) {
         events_path,
         shots_dir,
         shots_per_scene,
+        burst_frames,
+        burst_checkpoints,
         loading_shot_taken: false,
         last_game_timer: u32::MAX,
         catalog_logged: false,
@@ -1837,19 +1888,38 @@ impl RunnerState {
                         let offset_ms = offsets[next_shot_idx];
                         let shot_num = next_shot_idx + 1;
                         let sec = (offset_ms + 500) / 1000;
-                        let fname = format!(
-                            "{:02}_{}_{:02}_t{:02}s.png",
-                            idx + 1,
-                            scene.id,
+                        if should_burst_checkpoint(
                             shot_num,
-                            sec
-                        );
-                        bench_telemetry::request_bench_shot(sd.join(&fname));
-                        self.write_event(&format!(
-                            "{{\"event\":\"shot_queued\",\"scene_num\":{},\"id\":\"{}\",\"shot\":{shot_num},\"offset_ms\":{offset_ms},\"file\":\"{fname}\"}}",
-                            idx + 1,
-                            scene.id
-                        ));
+                            self.shots_per_scene,
+                            self.burst_frames,
+                            &self.burst_checkpoints,
+                        ) {
+                            let group = format!("{:02}_{}_{:02}_t{:02}s", idx + 1, scene.id, shot_num, sec);
+                            for b in 0..self.burst_frames {
+                                let fname = format!("{group}_b{b:02}.png");
+                                bench_telemetry::request_bench_shot(sd.join(&fname));
+                                self.write_event(&format!(
+                                    "{{\"event\":\"shot_queued\",\"scene_num\":{},\"id\":\"{}\",\"shot\":{shot_num},\"offset_ms\":{offset_ms},\"file\":\"{fname}\",\"burst_group\":\"{group}\",\"burst_idx\":{b},\"burst_len\":{}}}",
+                                    idx + 1,
+                                    scene.id,
+                                    self.burst_frames
+                                ));
+                            }
+                        } else {
+                            let fname = format!(
+                                "{:02}_{}_{:02}_t{:02}s.png",
+                                idx + 1,
+                                scene.id,
+                                shot_num,
+                                sec
+                            );
+                            bench_telemetry::request_bench_shot(sd.join(&fname));
+                            self.write_event(&format!(
+                                "{{\"event\":\"shot_queued\",\"scene_num\":{},\"id\":\"{}\",\"shot\":{shot_num},\"offset_ms\":{offset_ms},\"file\":\"{fname}\"}}",
+                                idx + 1,
+                                scene.id
+                            ));
+                        }
                         next_shot_idx += 1;
                     }
                 }
@@ -1959,7 +2029,7 @@ impl RunnerState {
                         self.stage = RunnerStage::Complete;
                         if self.config.exit_on_complete {
                             tracing::info!("benchmark suite complete; flushing screenshots and exiting cleanly");
-                            bench_telemetry::flush_bench_shots(10_000);
+                            bench_telemetry::flush_bench_shots(20_000);
                             std::thread::sleep(std::time::Duration::from_millis(250));
                             std::process::exit(0);
                         }
@@ -1998,6 +2068,27 @@ mod tests {
             vec![2000, 6000, 10000, 14000, 18000, 22000, 26000, 30000, 34000, 38000]
         );
         assert!(compute_shot_offsets_ms(40_000, 0).is_empty());
+    }
+
+    #[test]
+    fn burst_checkpoint_selection_respects_config_and_defaults() {
+        let def = parse_burst_checkpoints(None, 5);
+        assert_eq!(def, vec![2, 4]);
+        assert!(!should_burst_checkpoint(1, 5, 6, &def));
+        assert!(should_burst_checkpoint(2, 5, 6, &def));
+        assert!(!should_burst_checkpoint(3, 5, 6, &def));
+        assert!(should_burst_checkpoint(4, 5, 6, &def));
+        assert!(!should_burst_checkpoint(2, 5, 1, &def));
+
+        let all = parse_burst_checkpoints(Some("all"), 5);
+        assert!(all.is_empty());
+        assert!(should_burst_checkpoint(1, 5, 6, &all));
+        assert!(should_burst_checkpoint(5, 5, 6, &all));
+
+        let custom = parse_burst_checkpoints(Some("1, 3, 5"), 5);
+        assert_eq!(custom, vec![1, 3, 5]);
+        assert!(should_burst_checkpoint(3, 5, 4, &custom));
+        assert!(!should_burst_checkpoint(2, 5, 4, &custom));
     }
 
     #[test]

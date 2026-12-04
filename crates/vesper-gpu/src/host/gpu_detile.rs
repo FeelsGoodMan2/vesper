@@ -754,6 +754,17 @@ pub(crate) struct BatchItem<'a> {
     pub(crate) texture: &'a ID3D12Resource,
 }
 
+/// Computes the D3D12 host `SubresourceIndex` for staging footprint `i`
+/// (spanning mips `first..mips` across all slices), accounting for multi-slice
+/// array/cube textures even when `first > level0`.
+pub(crate) fn host_subresource_index(first: u32, level0: u32, mips: u32, i: usize) -> u32 {
+    let sub_mips = (mips - first).max(1);
+    let mip = first + (i as u32 % sub_mips);
+    let slice = i as u32 / sub_mips;
+    let host_mips = (mips - level0).max(1);
+    (mip - level0) + slice * host_mips
+}
+
 /// Dispatches batched GPU compute detiling for all `items` into disjoint
 /// 512B-aligned regions of the shared 128 MiB `DEFAULT` UAV scratch ring,
 /// emitting **one** `UAV -> COPY_SOURCE` barrier and **one**
@@ -928,7 +939,7 @@ pub(crate) fn record_batch(
                         pResource: std::mem::transmute_copy(item.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                            SubresourceIndex: item.first - item.level0 + i as u32,
+                            SubresourceIndex: host_subresource_index(item.first, item.level0, item.mips, i),
                         },
                     };
                     let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1023,5 +1034,21 @@ mod tests {
         .expect("3d");
         let (_, nbits) = swizzle_shifts(&vol).expect("3d shifts");
         assert!(nbits[2] > 0);
+    }
+
+    #[test]
+    fn host_subresource_index_handles_multi_slice_with_nonzero_first_mip() {
+        // Single-slice texture: 9 mips, level0=0, first=2 -> subresources 2..9.
+        for i in 0..7usize {
+            assert_eq!(host_subresource_index(2, 0, 9, i), 2 + i as u32);
+        }
+        // 6-face cubemap: 9 mips, level0=0, first=2 -> slice s, mip m -> m + s*9.
+        assert_eq!(host_subresource_index(2, 0, 9, 0), 2);  // slice 0, mip 2
+        assert_eq!(host_subresource_index(2, 0, 9, 6), 8);  // slice 0, mip 8
+        assert_eq!(host_subresource_index(2, 0, 9, 7), 11); // slice 1, mip 2
+        assert_eq!(host_subresource_index(2, 0, 9, 14), 20); // slice 2, mip 2
+        // Non-zero host level0=1, first=2, mips=9 -> host_mips=8.
+        assert_eq!(host_subresource_index(2, 1, 9, 0), 1);  // slice 0, host mip 1
+        assert_eq!(host_subresource_index(2, 1, 9, 7), 9);  // slice 1, host mip 1
     }
 }

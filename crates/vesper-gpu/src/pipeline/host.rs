@@ -2046,6 +2046,7 @@ mod tests {
                 }
                 out.unwrap()
             };
+            let _ = host.log_messages();
             let list = host.new_list().unwrap();
             use windows::core::Interface;
             let list2 = list.list.cast::<ID3D12GraphicsCommandList2>().unwrap();
@@ -2075,6 +2076,11 @@ mod tests {
                     right: 4,
                     bottom: 4,
                 }]);
+                let heaps = [
+                    Some(host.fallback_view_heap().expect("CBV/SRV/UAV heap").clone()),
+                    Some(host.fallback_sampler_heap().expect("sampler heap").clone()),
+                ];
+                list.list.SetDescriptorHeaps(&heaps);
                 list.list.SetGraphicsRootSignature(&root);
                 list.list.SetPipelineState(&pso);
                 list.list.SetGraphicsRootUnorderedAccessView(0, at);
@@ -2101,8 +2107,9 @@ mod tests {
                 )]);
             }
             list.close();
+            assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error recording launch::record");
             host.execute(&[&list]);
-            host.log_messages();
+            assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error executing launch::record");
             let mut ptr = std::ptr::null_mut();
             // SAFETY: `execute` waited for the card; four bytes were copied.
             unsafe {
@@ -2114,9 +2121,217 @@ mod tests {
         };
         assert_eq!(run(None, &[[5, 1, 1]]), 5, "one record");
         assert_eq!(run(Some(3), &[]), 3, "a count the CPU knows");
-        assert_eq!(run(None, &[[70_000, 1, 1], [7, 0, 1]]), 65_535, "bounded; an empty dimension");
+        assert_eq!(
+            run(None, &[[70_000, 1, 1], [u32::MAX, u32::MAX, u32::MAX], [7, 0, 1]]),
+            0,
+            "unfilled/over-limit records and empty dimensions drop to zero"
+        );
+        assert_eq!(run(None, &[[65_535, 1, 1], [7, 0, 1]]), 65_535, "max valid record; an empty dimension");
         let big = vec![[65_535, 1, 1]; 20];
         assert_eq!(u64::from(run(None, &big)), 16 * 65_535, "records past the budget");
         assert_eq!(((1u64 << 27) / (65_535 * 128)), 16);
+    }
+
+    /// Release budget-free amplification shader (`CHECK_BUDGET=0`) launches
+    /// valid records and drops sentinel/empty records with `roots[2]` unset,
+    /// `list.budget()` uncalled for records, and zero D3D12 debug layer errors.
+    #[test]
+    fn mesh_records_launch_without_budget_cleanly() {
+        let Some(host) = host() else {
+            return;
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        const COUNTING: &str = "struct V { float4 p : SV_Position; };
+            struct P { uint unused; };
+            RWByteAddressBuffer groups : register(u0, space0);
+            [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
+            void main(in payload P pl, out vertices V v[3], out indices uint3 t[1]) {
+                SetMeshOutputCounts(3, 1);
+                v[0].p = float4(0, 0, 0, 1);
+                v[1].p = float4(0, 0, 0, 1);
+                v[2].p = float4(0, 0, 0, 1);
+                t[0] = uint3(0, 1, 2);
+                uint was;
+                groups.InterlockedAdd(0, 1, was);
+            }";
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), COUNTING, "ms_6_6");
+        let mut params = vec![D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+        }];
+        params.extend(crate::indirect::launch::params());
+        let roots = [1, 2, 3];
+        let (root, root_blob) = root_signature(&host.device, &params, &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        let state = MeshState::of(&g);
+        let none = D3D12_SHADER_BYTECODE::default();
+        let name = super::super::library::name(
+            "launch no budget test",
+            &root_blob,
+            &[&ms, crate::indirect::launch::bytes_no_budget()],
+            &g.describe(),
+        );
+        let pso = mesh_pipeline(
+            &host.device,
+            &root,
+            crate::indirect::launch::code_no_budget(),
+            code(&ms),
+            none,
+            &state,
+            false,
+            &name,
+        )
+        .expect("the mesh pipeline with the budget-free launch stage");
+
+        let run = |direct: Option<u32>, records: &[[u32; 3]]| -> u32 {
+            let (buffer, data) = host.shared_buffer(4096).unwrap();
+            for (i, r) in records.iter().enumerate() {
+                // SAFETY: 4,096 mapped bytes; records of 16 bytes.
+                unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), data.add(16 * i).cast::<u32>(), 3) };
+            }
+            // SAFETY: a live buffer.
+            let base = unsafe { buffer.GetGPUVirtualAddress() };
+            let groups = host.uav_buffer(256).unwrap();
+            let readback = {
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                };
+                let rd = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut out: Option<ID3D12Resource> = None;
+                // SAFETY: a valid read-back buffer description.
+                unsafe {
+                    host.device
+                        .CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &rd,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut out,
+                        )
+                        .unwrap();
+                }
+                out.unwrap()
+            };
+            let _ = host.log_messages();
+            let list = host.new_list().unwrap();
+            use windows::core::Interface;
+            let list2 = list.list.cast::<ID3D12GraphicsCommandList2>().unwrap();
+            // SAFETY: an open list and live buffers.
+            unsafe {
+                let at = groups.GetGPUVirtualAddress();
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list2.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: 0 }, None);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: 4.0,
+                    Height: 4.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }]);
+                let heaps = [
+                    Some(host.fallback_view_heap().expect("CBV/SRV/UAV heap").clone()),
+                    Some(host.fallback_sampler_heap().expect("sampler heap").clone()),
+                ];
+                list.list.SetDescriptorHeaps(&heaps);
+                list.list.SetGraphicsRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetGraphicsRootUnorderedAccessView(0, at);
+            }
+            use crate::indirect::launch::{Launch, record_no_budget};
+            if let Some(x) = direct {
+                assert!(record_no_budget(&list, roots, Launch::Direct(x)));
+            }
+            for i in 0..records.len() {
+                assert!(record_no_budget(&list, roots, Launch::Record(base + 16 * i as u64)));
+            }
+            if direct.is_none() {
+                assert!(
+                    list.budget_resource().is_none(),
+                    "budget-free record launch must not allocate card_budget"
+                );
+            }
+            // SAFETY: an open list and live buffers.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 0, &groups, 0, 4);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &groups,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            list.close();
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "D3D12 debug layer reported an error recording budget-free launch"
+            );
+            host.execute(&[&list]);
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "D3D12 debug layer reported an error executing budget-free launch"
+            );
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: `execute` waited for the card; four bytes were copied.
+            unsafe {
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let n = *ptr.cast::<u32>();
+                readback.Unmap(0, None);
+                n
+            }
+        };
+        assert_eq!(run(None, &[[5, 1, 1]]), 5, "one record without budget");
+        assert_eq!(run(Some(3), &[]), 3, "direct count without budget");
+        assert_eq!(
+            run(None, &[[70_000, 1, 1], [u32::MAX, u32::MAX, u32::MAX], [7, 0, 1]]),
+            0,
+            "unfilled/over-limit records and empty dimensions drop to zero without budget"
+        );
     }
 }

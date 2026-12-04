@@ -142,6 +142,9 @@ pub(crate) struct Lowered {
     /// Whether the module created the `@bvh_va_cache` private global.
     #[cfg(test)]
     pub has_bvh_va_cache: bool,
+    /// Whether the module created the `@fault_page` private global.
+    #[cfg(test)]
+    pub has_fault_slot: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -390,6 +393,11 @@ struct Lower<'a> {
     mem_cache_block: usize,
     /// Whether this program performs any guest-memory store or atomic.
     has_memory_writes: bool,
+    /// Whether this program executes any `image_bvh*_intersect_ray` instruction.
+    has_bvh: bool,
+    /// Early-exit block for out-of-bounds lanes when `counted` splits the entry
+    /// block; these lanes skip `self.s.entry` and must keep `Term::Ret`.
+    counted_done: Option<usize>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -1792,6 +1800,7 @@ impl<'a> Lower<'a> {
                     && matches!(i.fields, Fields::Buffer { .. })
                     && (n.contains("store") || n.contains("atomic")))
         });
+        let has_bvh = insts().any(|i| i.name().starts_with("image_bvh"));
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2055,6 +2064,8 @@ impl<'a> Lower<'a> {
             offset_chunk_cache: HashMap::new(),
             mem_cache_block: usize::MAX,
             has_memory_writes,
+            has_bvh,
+            counted_done: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2291,7 +2302,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            match self.root_memory(&src, off, guard, false, false) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -2300,7 +2311,7 @@ impl<'a> Lower<'a> {
             }
         };
         let c = self.cur;
-        if sub.is_none() && n > 1 && Self::wide_loads() && let Some(h) = h {
+        if sub.is_none() && n > 1 && self.wide_loads() && let Some(h) = h {
             for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -2816,6 +2827,7 @@ impl<'a> Lower<'a> {
                 let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(original, Term::CondBr(runs, body, done));
                 self.s.m.terminate(done, Term::Ret);
+                self.counted_done = Some(done);
                 self.s.entry = body;
             }
         }
@@ -2937,6 +2949,7 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let loop_counters = self.counters.len() as u32;
         self.fill_phis()?;
+        self.flush_deferred_faults();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2999,6 +3012,8 @@ impl<'a> Lower<'a> {
             udiv_emitted: self.s.m.count_bin(Bin::UDiv),
             #[cfg(test)]
             has_bvh_va_cache: self.s.has_bvh_va_cache(),
+            #[cfg(test)]
+            has_fault_slot: self.s.fault_slot_if_any().is_some(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3757,7 +3772,7 @@ impl<'a> Lower<'a> {
     /// is the null view. With `uniform`, the address is wave-uniform (SGPRs) so the
     /// heap handle omits `NonUniformResourceIndex`.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         self.sync_mem_cache_block(c);
         let base_lo = self.s.m.page_base(lo, 8);
@@ -3814,36 +3829,15 @@ impl<'a> Lower<'a> {
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
         let copy = self.s.m.bin(c, Bin::And, number, mask);
-        // A page without a copy: its number, at a place by the number. In a
-        // branch: the notes lie in the PC's memory, and a store there with
-        // every node of every ray would be most of what a trace does.
+        // A page without a copy: record its number into the per-lane deferred
+        // `fault_page` slot (branchless, no UAV barrier inside hot loops) and
+        // flush once at shader exit.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        debug_assert!(MEMORY_FAULTS.is_power_of_two());
-        let mask_faults = k(self, MEMORY_FAULTS - 1);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let noting = self.begin_guarded(Some(missing));
-        let c = self.cur;
-        let idx = self.s.m.bin(c, Bin::And, page, mask_faults);
-        let is_zero = self.s.m.cmp(c, pred::EQ, idx, zero);
-        let one = k(self, 1);
-        let idx = self.s.m.select(c, is_zero, one, idx);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, idx, k2);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
-        self.end_guarded(noting, &[]);
+        self.record_memory_fault(missing, page);
         let c = self.cur;
         let page_there = self.s.m.cmp(c, pred::NE, copy, zero);
         self.page_there = Some(page_there);
@@ -3890,6 +3884,75 @@ impl<'a> Lower<'a> {
         (h, byte)
     }
 
+    /// Records an unmapped non-zero guest page number into the per-lane
+    /// private `fault_page` slot without emitting branches or `rawBufferStore`
+    /// UAV barriers inside hot loops. Flushed once at shader exit by
+    /// [`Self::flush_deferred_faults`].
+    pub(super) fn record_memory_fault(&mut self, missing: V, page: V) {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let nonzero = self.s.m.cmp(c, pred::NE, page, zero);
+        let record = self.s.m.bin(c, Bin::And, missing, nonzero);
+        let g = self.s.fault_slot();
+        let ptr = self.s.m.element(c, g, zero);
+        let prev = self.s.m.load(c, ptr);
+        let next = self.s.m.select(c, record, page, prev);
+        self.s.m.store(c, ptr, next);
+    }
+
+    /// Redirects shader exits (other than `counted_done`, which skipped
+    /// `self.s.entry`) through one epilogue block that flushes a non-zero
+    /// per-lane `fault_page` to `SLOT_FAULTS`.
+    fn flush_deferred_faults(&mut self) {
+        use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+        let Some(fault_slot) = self.s.fault_slot_if_any() else {
+            return;
+        };
+        let ret_blocks: Vec<usize> = (0..self.s.m.block_count())
+            .filter(|&b| {
+                Some(b) != self.counted_done && matches!(self.s.m.block_term(b), Some(Term::Ret))
+            })
+            .collect();
+        if ret_blocks.is_empty() {
+            return;
+        }
+        let epilogue = self.s.m.new_block();
+        for b in ret_blocks {
+            self.s.m.terminate(b, Term::Br(epilogue));
+        }
+        self.cur = epilogue;
+        let zero = self.s.m.i32(0);
+        let ptr = self.s.m.element(epilogue, fault_slot, zero);
+        let page = self.s.m.load(epilogue, ptr);
+        let has_fault = self.s.m.cmp(epilogue, pred::NE, page, zero);
+        debug_assert!(MEMORY_FAULTS.is_power_of_two());
+        let mask_faults = self.s.m.i32(MEMORY_FAULTS - 1);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let noting = self.begin_guarded(Some(has_fault));
+        let c = self.cur;
+        let idx = self.s.m.bin(c, Bin::And, page, mask_faults);
+        let is_zero = self.s.m.cmp(c, pred::EQ, idx, zero);
+        let one = self.s.m.i32(1);
+        let idx = self.s.m.select(c, is_zero, one, idx);
+        let k2 = self.s.m.i32(2);
+        let place = self.s.m.bin(c, Bin::Shl, idx, k2);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
+        self.end_guarded(noting, &[]);
+        let end = self.cur;
+        self.s.m.terminate(end, Term::Ret);
+    }
+
     /// The title address in the root view `src` is built around, in a program
     /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
     fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
@@ -3917,7 +3980,14 @@ impl<'a> Lower<'a> {
     /// another block.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(
+        &mut self,
+        src: &Source,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+        uniform: bool,
+    ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3940,7 +4010,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store, false);
+        let (h, byte) = self.memory(sum, hi, guard, store, uniform);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -7089,9 +7159,10 @@ impl<'a> Lower<'a> {
 
     /// Whether the dwords of one console load are read by one call for up
     /// to four of them (`bitcode::opt::WIDE` of `VESPER_SHADER_OPT`), not
-    /// by a call each.
-    fn wide_loads() -> bool {
-        super::shader_opt() & super::bitcode::opt::WIDE != 0
+    /// by a call each. Skipped for BVH raytracing shaders (`has_bvh`), where
+    /// 4-wide raw loads force 4-aligned VGPR tuples and hurt occupancy.
+    fn wide_loads(&self) -> bool {
+        !self.has_bvh && (super::shader_opt() & super::bitcode::opt::WIDE != 0)
     }
 
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
@@ -7237,7 +7308,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = self.wide_loads();
             if wide {
                 let dwords = self.raw_dwords(h, addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
@@ -7300,7 +7371,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, false, true) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -7308,7 +7379,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if self.wide_loads() && count > 1 {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -9236,13 +9307,13 @@ impl<'a> Lower<'a> {
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, a, den)
+                                self.s.m.bin_flags(c, Bin::SDiv, a, den, super::bitcode::FMF_ARCP)
                             } else if let Some(&den) = self.rcp_sources.get(&a) {
                                 #[cfg(test)]
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, bb, den)
+                                self.s.m.bin_flags(c, Bin::SDiv, bb, den, super::bitcode::FMF_ARCP)
                             } else {
                                 self.s.m.bin(c, Bin::Mul, a, bb)
                             }
@@ -9483,7 +9554,11 @@ impl<'a> Lower<'a> {
                         .is_some_and(|val| self.div_scale_vals.contains(&val)),
                     _ => false,
                 };
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if super::fast_rcp_on() && !from_div_scale {
+                    self.s.m.bin_flags(c, Bin::SDiv, one, a, super::bitcode::FMF_ARCP)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 if super::fast_rcp_on() && !from_div_scale && !v.clamp && v.omod == 0 {
                     self.rcp_sources.insert(r, a);
                 }
@@ -10515,7 +10590,11 @@ impl<'a> Lower<'a> {
                 "v_rcp_f16" => {
                     let a = self.half_fsrc(inst, 0)?;
                     let one = self.s.m.f32(1.0f32.to_bits());
-                    self.s.m.bin(c, Bin::SDiv, one, a)
+                    if super::fast_rcp_on() {
+                        self.s.m.bin_flags(c, Bin::SDiv, one, a, super::bitcode::FMF_ARCP)
+                    } else {
+                        self.s.m.bin(c, Bin::SDiv, one, a)
+                    }
                 }
                 _ => {
                     let a = self.half_fsrc(inst, 0)?;
@@ -12867,7 +12946,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            if raw.is_some() && count > 1 && Self::wide_loads() {
+            if raw.is_some() && count > 1 && self.wide_loads() {
                 for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
@@ -12893,7 +12972,9 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte)) =
+                self.root_memory(src, off, guard, store || atomic.is_some(), false)
+            {
                 off = byte;
             }
         }
@@ -13457,25 +13538,36 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
-            let limit = if let Some(m) = self.s.mesh {
-                if primitive {
-                    m.max_primitives
-                } else {
-                    m.max_vertices
-                }
-            } else {
-                0
-            };
-            let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let dyn_limit = self
+                .mesh_counts
+                .map(|(verts, prims)| if primitive { prims } else { verts });
+            let mesh_guard = if let Some(lim) = dyn_limit {
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
                     None => Some(in_bounds),
                 }
             } else {
-                guard
+                let limit = if let Some(m) = self.s.mesh {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                } else {
+                    0
+                };
+                let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
+                if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
+                } else {
+                    guard
+                }
             };
             self.begin_guarded(mesh_guard)
         } else {
@@ -13546,7 +13638,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, dyn_prims)) = self.mesh_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_prims);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -13565,20 +13663,32 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
-        // A primitive that names a vertex past the declared count, or one
-        // no lane writes (lane n writes vertex n alone), is culled too: the
-        // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        // A primitive that names a vertex past the allocated/declared count, or
+        // one no lane writes (lane n writes vertex n alone), is culled too: the
+        // host would read a vertex nothing set or past the Attribute Ring.
+        let written = if let Some((dyn_verts, _)) = self.mesh_counts {
+            let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
+            if self.s.mesh.is_some_and(|m| threads < m.max_vertices) {
+                let t = self.s.m.i32(threads);
+                let lt = self.s.m.cmp(c, pred::IULT, dyn_verts, t);
+                Some(self.s.m.select(c, lt, dyn_verts, t))
+            } else {
+                Some(dyn_verts)
+            }
+        } else {
+            self.s.mesh.map(|m| {
+                self.s.m.i32(
+                    m.max_vertices
+                        .min(self.s.threads.map_or(u32::MAX, |t| t[0])),
+                )
+            })
+        };
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
-                let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }

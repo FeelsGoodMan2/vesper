@@ -12,30 +12,42 @@ pub(super) enum FsrPreset {
     Quality,
     Balanced,
     Performance,
+    UltraPerformance,
 }
 
 impl FsrPreset {
     pub(super) fn requested() -> Result<Option<Self>> {
-        match std::env::var("VESPER_FSR_4K") {
+        let raw = match std::env::var("VESPER_FSR") {
+            Ok(v) if !v.trim().is_empty() => Ok(v),
+            Ok(_) | Err(std::env::VarError::NotPresent) => std::env::var("VESPER_FSR_4K"),
+            Err(error) => Err(error),
+        };
+        match raw {
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Ok(name) if name == "0" => Ok(None),
-            Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
-                .map(Some)
-                .with_context(|| {
+            Ok(name) => {
+                let norm = name.trim().to_ascii_lowercase();
+                if norm.is_empty() || norm == "0" || norm == "off" || norm == "none" {
+                    return Ok(None);
+                }
+                Self::from_name(&norm).map(Some).with_context(|| {
                     format!(
-                        "VESPER_FSR_4K={name}: expected native, quality, balanced, performance or 0"
+                        "VESPER_FSR={name}: expected native, quality, balanced, performance, ultra_performance or off"
                     )
-                }),
+                })
+            }
             Err(error) => Err(error.into()),
         }
     }
 
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
-            "native" | "nativeaa" => Some(Self::Native),
+            "native" | "nativeaa" | "native_aa" => Some(Self::Native),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
+            "ultra_performance" | "ultraperformance" | "ultra-performance" | "ultra_perf" => {
+                Some(Self::UltraPerformance)
+            }
             _ => None,
         }
     }
@@ -46,30 +58,62 @@ impl FsrPreset {
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
+            Self::UltraPerformance => "ultra_performance",
         }
     }
 
-    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
-    pub(super) fn mode(self) -> u8 {
+    pub(super) fn display_name(self) -> &'static str {
+        match self {
+            Self::Native => "Native AA",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::UltraPerformance => "Ultra Perf",
+        }
+    }
+
+    /// SDK quality mode recorded in the title's upscaler state.
+    ///
+    /// When a smart-tier render scale exceeds standard Quality (`2/3`), e.g.
+    /// `0.75` (`1920x1080 -> 2560x1440`), report mode `0` (Native AA) so any
+    /// SDK max-render allocation query covers the full output extent while our
+    /// patched float scale drives the exact internal resolution.
+    pub(super) fn mode_for(self, output: [u32; 2]) -> u8 {
+        if self.render_scale_for(output) > (2.0 / 3.0) + 1e-4 {
+            return 0;
+        }
         match self {
             Self::Native => 0,
             Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
+            Self::UltraPerformance => 4,
         }
     }
 
-    pub(super) fn render_scale(self) -> f32 {
+    /// Smart-tier render scale for `output`:
+    /// - 4K (`3840x2160`): Quality = `2560x1440` (`2/3`), Balanced = `2258x1270` (`1/1.7`),
+    ///   Performance = `1920x1080` (`0.5`), Ultra Perf = `1280x720` (`1/3`).
+    /// - 1440p (`2560x1440`): Quality = `1920x1080` (`0.75`), Balanced = `1706x960` (`2/3`),
+    ///   Performance = `1280x720` (`0.5`).
+    /// - 1080p (`1920x1080`): Quality = `1280x720` (`2/3`), Balanced = `1129x635` (`1/1.7`),
+    ///   Performance = `960x540` (`0.5`).
+    pub(super) fn render_scale_for(self, output: [u32; 2]) -> f32 {
+        let is_1440p = output[0] == 2560 && output[1] == 1440;
         match self {
             Self::Native => 1.0,
+            Self::Quality if is_1440p => 0.75,
             Self::Quality => 2.0 / 3.0,
+            Self::Balanced if is_1440p => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
+            Self::UltraPerformance => 1.0 / 3.0,
         }
     }
 
     pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|size| (size as f32 * self.render_scale()) as u32)
+        let scale = self.render_scale_for(output);
+        output.map(|size| (size as f32 * scale) as u32)
     }
 }
 
@@ -103,7 +147,9 @@ pub(super) fn prepare_fsr_4k(
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    if preset != FsrPreset::Quality {
+    let scale = preset.render_scale_for(output);
+    let needs_custom_scale = (scale - (2.0f32 / 3.0)).abs() > 1e-4;
+    if needs_custom_scale {
         ensure!(
             *field::<10>(image, NATIVE_LOAD)?
                 == [0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08]
@@ -112,13 +158,14 @@ pub(super) fn prepare_fsr_4k(
             "Unexpected Series X FSR scale instructions"
         );
     }
+    let sdk_mode = preset.mode_for(output);
     // The original selector has already run its capability check. An
     // explicit FSR session uses renderer 7 every time it queries this.
     *field::<8>(image, 0x007e_9421)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // Record the SDK mode and jump to the scaled-scene branch.
     *field::<14>(image, 0x028e_f69a)? = [
         0xb8,
-        preset.mode(),
+        sdk_mode,
         0,
         0,
         0,
@@ -132,19 +179,20 @@ pub(super) fn prepare_fsr_4k(
         0xeb,
         0x0a,
     ];
-    if preset != FsrPreset::Quality {
+    if needs_custom_scale {
         // The jump makes the native-scale instruction unreachable. Reuse
         // its RIP operand bytes for a private literal, leaving the constants
         // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
-        *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
+        *field::<4>(image, local_scale)? = scale.to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
     tracing::info!(
         renderer = 7,
         preset = preset.name(),
-        quality = preset.mode(),
+        quality = sdk_mode,
+        scale,
         expected_render = ?preset.render_size(output),
         ?output,
         "Selected Series X FSR"
@@ -194,7 +242,7 @@ mod tests {
             );
             assert_eq!(
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
-                u32::from(preset.mode()).to_le_bytes()
+                u32::from(preset.mode_for([3840, 2160])).to_le_bytes()
             );
             assert_eq!(preset.render_size([3840, 2160]), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
@@ -205,12 +253,25 @@ mod tests {
     }
 
     #[test]
-    fn presets_scale_1440p_output_cleanly() {
+    fn presets_scale_smart_tiers_cleanly() {
+        // 4K smart tiers
+        assert_eq!(FsrPreset::Native.render_size([3840, 2160]), [3840, 2160]);
+        assert_eq!(FsrPreset::Quality.render_size([3840, 2160]), [2560, 1440]);
+        assert_eq!(FsrPreset::Balanced.render_size([3840, 2160]), [2258, 1270]);
+        assert_eq!(FsrPreset::Performance.render_size([3840, 2160]), [1920, 1080]);
+        assert_eq!(FsrPreset::UltraPerformance.render_size([3840, 2160]), [1280, 720]);
+        // 1440p smart tiers: Quality = 1080p (0.75x), Balanced = 960p (2/3), Perf = 720p (0.5x)
         assert_eq!(FsrPreset::Native.render_size([2560, 1440]), [2560, 1440]);
-        assert_eq!(FsrPreset::Quality.render_size([2560, 1440]), [1706, 960]);
+        assert_eq!(FsrPreset::Quality.render_size([2560, 1440]), [1920, 1080]);
+        assert_eq!(FsrPreset::Quality.mode_for([2560, 1440]), 0);
+        assert_eq!(FsrPreset::Balanced.render_size([2560, 1440]), [1706, 960]);
         assert_eq!(FsrPreset::Performance.render_size([2560, 1440]), [1280, 720]);
+        // 1080p smart tiers
+        assert_eq!(FsrPreset::Quality.render_size([1920, 1080]), [1280, 720]);
+        assert_eq!(FsrPreset::Performance.render_size([1920, 1080]), [960, 540]);
         assert_eq!(FsrPreset::from_name("native"), Some(FsrPreset::Native));
         assert_eq!(FsrPreset::from_name("nativeaa"), Some(FsrPreset::Native));
+        assert_eq!(FsrPreset::from_name("ultra_performance"), Some(FsrPreset::UltraPerformance));
         assert_eq!(FsrPreset::from_name("ultra"), None);
     }
 }

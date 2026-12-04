@@ -213,6 +213,24 @@ pub(crate) fn dispatch_runs_mode() -> u8 {
     u8::from(crate::toggled!("VESPER_DISPATCH_RUNS"))
 }
 
+/// Whether indirect argument clamps maintain per-list total work budgets
+/// via `card_budget` atomics (`VESPER_INDIRECT_BUDGET`: default `0` in
+/// release builds where per-record bounds & sentinel checks suffice and
+/// `card_budget_out` is skipped; default `1` in diagnostics/test builds).
+pub(crate) fn budget_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", test))]
+        {
+            std::env::var_os("VESPER_INDIRECT_BUDGET").is_none_or(|v| v != "0")
+        }
+        #[cfg(not(any(feature = "diagnostics", test)))]
+        {
+            std::env::var_os("VESPER_INDIRECT_BUDGET").is_some_and(|v| v == "1")
+        }
+    })
+}
+
 /// Dispatch runs opened, and records that joined one ([`dispatch_runs`]).
 pub(crate) static DISPATCH_RUNS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -285,10 +303,12 @@ static const uint GROUPS = 1u << 20;
 // round for each record of a window, and in memory the CPU maps (where the
 // budget was, and is with VESPER_INDIRECT_CARD_BUDGET=0) every atomic
 // crosses the bus on a card of its own.
+#if CHECK_BUDGET
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -300,16 +320,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
+#if !CHECK_BUDGET
+    if (!active) {
+        return;
+    }
+#endif
     uint src_at = args_offset + id.x * stride;
     uint dst_at = id.x * stride;
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#if CHECK_BUDGET
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -352,6 +379,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+#if CHECK_BUDGET
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -423,6 +451,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#else
+    bool over = false;
+#endif
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -518,7 +549,20 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    make_from_budget(device, source, budget_enabled())
+}
+
+fn make_from_budget(
+    device: &ID3D12Device,
+    source: &str,
+    check_budget: bool,
+) -> windows::core::Result<Clamp> {
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define CHECK_BUDGET {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        u32::from(check_budget),
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -679,7 +723,13 @@ fn bound_inner(
     ahead: bool,
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, dst) = (clamp()?, list.indirect_scratch(bytes)?);
+    let budget = if budget_enabled() {
+        list.budget()?
+    } else {
+        // SAFETY: `dst` is a live 64 KiB-aligned UAV buffer; `u1` is untouched when `CHECK_BUDGET == 0`.
+        unsafe { dst.GetGPUVirtualAddress() }
+    };
     let done = clamp_into(list, c, &dst, budget, src, src_uav, count, count_uav, spec, ahead);
     if done {
         CLAMPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -810,6 +860,7 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    list.time_tag("indirect_clamp");
     if enhanced_clamp_list(list).is_some() {
         let dst_used = !list.first_use(dst.as_raw() as usize);
         return record_clamp_enhanced(list, c, dst, dst_used, budget, src, src_uav, count, count_uav, spec, ahead);
@@ -817,6 +868,9 @@ fn clamp_into(
     let before = list.indirect_state(dst);
     let recorded = record_clamp_with(c, CmdList::Rec(&list.list), (dst, before), budget, src, count, spec, ahead);
     if recorded {
+        if spec.2 > 0 {
+            list.ran_dispatch(c.pso.as_raw() as usize, "[vesper indirect clamp]", [spec.2.div_ceil(64), 1, 1], &[]);
+        }
         list.indirect_readable(dst);
     }
     recorded
@@ -852,8 +906,8 @@ fn record_clamp_enhanced(
     if records == 0 {
         return true;
     }
-    let budget_res = list.budget_resource();
-    let mut pre_bufs: [D3D12_BUFFER_BARRIER; 4] =
+    let budget_res = budget_enabled().then(|| list.budget_resource()).flatten();
+    let mut pre_bufs: [D3D12_BUFFER_BARRIER; 3] =
         std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
     let mut pre_len = 0usize;
     if waits {
@@ -898,16 +952,6 @@ fn record_clamp_enhanced(
             }
             pre_len += 1;
         }
-        if let Some(budget_res) = budget_res {
-            pre_bufs[pre_len] = enhanced_buffer_barrier(
-                budget_res,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            );
-            pre_len += 1;
-        }
     }
     if dst_used {
         pre_bufs[pre_len] = enhanced_buffer_barrier(
@@ -927,10 +971,14 @@ fn record_clamp_enhanced(
         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
     )];
     // SAFETY: an open list; live buffers; compute shader + root signature.
+    // `budget_res` (`card_budget`) is transitioned via legacy `ResourceBarrier`
+    // (`COMMON -> COPY_DEST -> UNORDERED_ACCESS` in `HostList::zero_card_budget`),
+    // so it uses a spec-legal legacy UAV barrier instead of Enhanced `Barrier`.
     unsafe {
-        if pre_len > 0
-            && !list.list.enhanced_buffers(&pre_bufs[..pre_len])
-            && waits
+        if pre_len > 0 {
+            list.list.enhanced_buffers(&pre_bufs[..pre_len]);
+        }
+        if waits
             && let Some(budget_res) = budget_res
         {
             list.list.barriers(&[uav_barrier_for(budget_res)]);
@@ -944,6 +992,7 @@ fn record_clamp_enhanced(
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.SetComputeRootUnorderedAccessView(4, budget);
         list.list.Dispatch(records.div_ceil(64), 1, 1);
+        list.ran_dispatch(c.pso.as_raw() as usize, "[vesper indirect clamp]", [records.div_ceil(64), 1, 1], &[]);
         list.list.enhanced_buffers(&post_buf);
     }
     true
@@ -1140,9 +1189,14 @@ pub(crate) fn open_batch_cached(
     recent: &[(u64, ID3D12Resource, bool)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
-    let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
+    let budget = if budget_enabled() {
+        list.budget()?
+    } else {
+        // SAFETY: `dst` is a live 64 KiB-aligned UAV buffer; `u1` is untouched when `CHECK_BUDGET == 0`.
+        unsafe { dst.GetGPUVirtualAddress() }
+    };
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -3988,6 +4042,82 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
+        }
+    }
+
+    #[test]
+    fn warp_clamp_without_budget_compiles_and_bounds_sentinels() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let single = make_from_budget(&warp.device, SOURCE, false)
+            .expect("single clamp with CHECK_BUDGET=0 must compile on WARP");
+        let batched = make_from_budget(&warp.device, batch::SOURCE, false)
+            .expect("batch clamp with CHECK_BUDGET=0 must compile on WARP");
+
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(256);
+        let (dst, dst_ptr, dst_gpu) = warp.shared_buffer(256);
+        // Record 0 (valid mesh: 12x1x1), Record 1 (unfilled sentinel 0xffff_ffff).
+        // SAFETY: mapped 256-byte shared buffers.
+        unsafe {
+            let s = src_ptr.cast::<u32>();
+            s.add(0).write_volatile(12);
+            s.add(1).write_volatile(3);
+            s.add(2).write_volatile(2);
+            s.add(3).write_volatile(u32::MAX);
+            s.add(4).write_volatile(1);
+            s.add(5).write_volatile(1);
+        }
+        assert!(record_clamp_as(
+            &single,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            dst_gpu,
+            (&src, 0),
+            None,
+            (10, 12, 2),
+            false,
+        ));
+        warp.submit_and_wait();
+        // SAFETY: completed on WARP; reading clamped output words.
+        unsafe {
+            let d = dst_ptr.cast::<u32>();
+            assert_eq!((d.add(0).read_volatile(), d.add(1).read_volatile(), d.add(2).read_volatile()), (12, 1, 1));
+            assert_eq!((d.add(3).read_volatile(), d.add(4).read_volatile(), d.add(5).read_volatile()), (0, 0, 0));
+        }
+
+        // Batch clamp with CHECK_BUDGET=0: clamp a valid draw and an oversized draw sentinel.
+        let (_jobs_buf, jobs_ptr, jobs_gpu) = warp.shared_buffer(batch::TABLE);
+        // SAFETY: mapped buffers.
+        unsafe {
+            let s = src_ptr.cast::<u32>();
+            s.add(16).write_volatile(100);
+            s.add(17).write_volatile(4);
+            s.add(18).write_volatile(0);
+            s.add(19).write_volatile(0);
+            s.add(20).write_volatile(1u32 << 24);
+            s.add(21).write_volatile(2);
+            s.add(22).write_volatile(0);
+            s.add(23).write_volatile(0);
+            let mut table = batch::Table::new(jobs_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(table.place(1, 64, 0), Some(0));
+            assert_eq!(table.place(1, 80, 0), Some(u64::from(batch::SLOT)));
+        }
+        batch::record(
+            &batched,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            dst_gpu,
+            [src_gpu; batch::SOURCES],
+            jobs_gpu,
+        );
+        warp.submit_and_wait();
+        // SAFETY: completed on WARP.
+        unsafe {
+            let d = dst_ptr.cast::<u32>();
+            assert_eq!((d.add(0).read_volatile(), d.add(1).read_volatile()), (100, 4));
+            let s1 = (batch::SLOT / 4) as usize;
+            assert_eq!((d.add(s1).read_volatile(), d.add(s1 + 1).read_volatile()), (0, 0));
         }
     }
 }

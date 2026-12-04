@@ -101,6 +101,7 @@ impl Upload {
                 let blocks = n.max(ARENA / BLOCK);
                 let bytes = (blocks * BLOCK) as u64;
                 let at = reserve(blocks * BLOCK)?;
+                crate::watch::title_memory_watched(at, blocks * BLOCK);
                 // Vesper's own `AllocateFromCommandAllocatorX` CPU-upload arenas are
                 // written by CPU and read by shaders (never written back by GPU).
                 crate::shadow::note_xmem_range(

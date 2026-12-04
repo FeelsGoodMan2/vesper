@@ -329,10 +329,21 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+///
+/// Returns `false` if the host D3D12 device could not be created or became
+/// removed during the batch (so the caller retries instead of recording
+/// device-less pipelines as refused/done).
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> bool {
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    // SAFETY: a live D3D12 device; query its current removal status.
+    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+        return false;
+    }
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return true };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -354,8 +365,14 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
+        // SAFETY: live D3D12 device; if device loss occurred mid-batch, stop
+        // immediately so the remaining pipelines are retried in a fresh worker.
+        if !made && unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            return false;
+        }
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    true
 }
 
 #[allow(clippy::type_complexity)]

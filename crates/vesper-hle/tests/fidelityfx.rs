@@ -278,9 +278,10 @@ fn the_titles_upscaler_runs_on_the_host() {
         );
         out
     };
-    // Exercise the 4K presets or the stock 1080p output size.
+    // Exercise the smart-tier presets or the stock 1080p output size.
     let (render, output) = match std::env::var("VESPER_FSR_TEST_PRESET").as_deref() {
         Ok("1080p") => ([1280u32, 720], [1920u32, 1080]),
+        Ok("1440p_quality") => ([1920, 1080], [2560, 1440]),
         Ok("balanced") => ([2258, 1270], [3840, 2160]),
         Ok("performance") => ([1920, 1080], [3840, 2160]),
         _ => ([2560, 1440], [3840, 2160]),
@@ -402,6 +403,8 @@ fn the_titles_upscaler_runs_on_the_host() {
     };
     let expected_sizes = if output == [1920, 1080] {
         [[1280, 720], [1129, 635], [960, 540]]
+    } else if output == [2560, 1440] {
+        [[1706, 960], [1505, 847], [1280, 720]]
     } else {
         [[2560, 1440], [2258, 1270], [1920, 1080]]
     };
