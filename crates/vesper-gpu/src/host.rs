@@ -1136,7 +1136,218 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// host sides of title lists the title made and has not used (a host list
 /// cost 0.68 MB of private memory in run 69: 431 MB for the 632 the title
 /// makes at its start).
+/// Host lists made, preludes made, private-memory growth (diagnostics), and
+/// unused lists alive.
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Live D3D12 resource/heap byte and object trackers by memory category,
+/// decremented automatically via a COM `SetPrivateDataInterface` drop hook.
+pub(crate) const LIVE_UPLOAD: usize = 0;
+pub(crate) const LIVE_SHARED_SMALL: usize = 1;
+pub(crate) const LIVE_SHARED_MED: usize = 2;
+pub(crate) const LIVE_SHARED_LARGE: usize = 3;
+pub(crate) const LIVE_READBACK: usize = 4;
+pub(crate) const LIVE_GPU_UPLOAD: usize = 5;
+pub(crate) const LIVE_DEFAULT_UAV: usize = 6;
+pub(crate) const LIVE_ALIASED_REGION: usize = 7;
+pub(crate) const LIVE_ALIASED_SECTION: usize = 8;
+const LIVE_BUCKETS: usize = 9;
+
+static D3D12_LIVE_COUNT: [std::sync::atomic::AtomicU64; LIVE_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; LIVE_BUCKETS];
+static D3D12_LIVE_BYTES: [std::sync::atomic::AtomicU64; LIVE_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; LIVE_BUCKETS];
+
+#[repr(C)]
+struct LiveTrackNotice {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    bucket: usize,
+    bytes: u64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+struct LiveTrackMethods([*const (); 3]);
+// SAFETY: static COM vtable containing only function pointers.
+unsafe impl Sync for LiveTrackMethods {}
+static LIVE_TRACK_METHODS: LiveTrackMethods = LiveTrackMethods([
+    live_track_query as *const (),
+    live_track_add_ref as *const (),
+    live_track_release as *const (),
+]);
+
+unsafe extern "system" fn live_track_query(
+    this: *mut std::ffi::c_void,
+    iid: *const windows::core::GUID,
+    out: *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT {
+    // SAFETY: standard COM QueryInterface pointer contract.
+    unsafe {
+        if out.is_null() {
+            return windows::core::HRESULT(0x8000_4003_u32 as i32);
+        }
+        if iid.as_ref().is_some_and(|iid| *iid == windows::core::IUnknown::IID) {
+            live_track_add_ref(this);
+            *out = this;
+            return windows::core::HRESULT(0);
+        }
+        *out = std::ptr::null_mut();
+    }
+    windows::core::HRESULT(0x8000_4002_u32 as i32)
+}
+
+unsafe extern "system" fn live_track_add_ref(this: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: `this` points to a live `LiveTrackNotice` box.
+    unsafe { (*this.cast::<LiveTrackNotice>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn live_track_release(this: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: `this` points to a live `LiveTrackNotice` box; the final release frees it.
+    unsafe {
+        let left = (*this.cast::<LiveTrackNotice>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            let gone = Box::from_raw(this.cast::<LiveTrackNotice>());
+            if gone.armed.load(Ordering::Acquire) && gone.bucket < LIVE_BUCKETS {
+                D3D12_LIVE_COUNT[gone.bucket].fetch_sub(1, Ordering::Relaxed);
+                D3D12_LIVE_BYTES[gone.bucket].fetch_sub(gone.bytes, Ordering::Relaxed);
+            }
+        }
+        left
+    }
+}
+
+/// Opt-in live D3D12 Shared/VRAM memory breakdown (`VESPER_MEM_BREAKDOWN=1`, off by default).
+pub(crate) fn mem_breakdown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_MEM_BREAKDOWN").is_some_and(|v| v != "0"))
+}
+
+/// Attaches a lock-free live-byte drop tracker to a D3D12 object.
+fn track_d3d12_object(object: &ID3D12Object, bucket: usize, bytes: u64) {
+    use windows::core::{GUID, IUnknown};
+    const KEY: GUID = GUID::from_u128(0x7e4c92a1_3f10_4b8d_9c21_6a0f5d8e4b12);
+    if bucket >= LIVE_BUCKETS {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(LiveTrackNotice {
+        methods: &LIVE_TRACK_METHODS.0,
+        references: AtomicU32::new(1),
+        bucket,
+        bytes,
+        armed: std::sync::atomic::AtomicBool::new(false),
+    }));
+    // SAFETY: `raw` is a valid COM object with refcount 1; `from_raw` owns that
+    // reference and releases it at scope exit while `object` holds its own.
+    unsafe {
+        let notice = IUnknown::from_raw(raw.cast());
+        if object.SetPrivateDataInterface(&KEY, &notice).is_ok() {
+            D3D12_LIVE_COUNT[bucket].fetch_add(1, Ordering::Relaxed);
+            D3D12_LIVE_BYTES[bucket].fetch_add(bytes, Ordering::Relaxed);
+            (*raw).armed.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn track_d3d12_resource(resource: &ID3D12Resource, bucket: usize, bytes: u64) {
+    if !mem_breakdown_on() {
+        return;
+    }
+    if let Ok(object) = resource.cast::<ID3D12Object>() {
+        track_d3d12_object(&object, bucket, bytes);
+    }
+}
+
+pub(crate) fn track_d3d12_heap(heap: &ID3D12Heap, bucket: usize, bytes: u64) {
+    if !mem_breakdown_on() {
+        return;
+    }
+    if let Ok(object) = heap.cast::<ID3D12Object>() {
+        track_d3d12_object(&object, bucket, bytes);
+    }
+}
+
+fn log_shared_mem_breakdown() {
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let cnt = |i: usize| D3D12_LIVE_COUNT[i].load(Ordering::Relaxed);
+    let byt = |i: usize| D3D12_LIVE_BYTES[i].load(Ordering::Relaxed);
+
+    let (local_use, local_budget, nonlocal_use, nonlocal_budget) = host()
+        .and_then(|h| h.video_memory_groups())
+        .map(|[own, shared]| (own[1], own[0], shared[1], shared[0]))
+        .unwrap_or((0, 0, 0, 0));
+
+    let up_b = byt(LIVE_UPLOAD);
+    let sh_sm_b = byt(LIVE_SHARED_SMALL);
+    let sh_md_b = byt(LIVE_SHARED_MED);
+    let sh_lg_b = byt(LIVE_SHARED_LARGE);
+    let sh_b = sh_sm_b + sh_md_b + sh_lg_b;
+    let sh_n = cnt(LIVE_SHARED_SMALL) + cnt(LIVE_SHARED_MED) + cnt(LIVE_SHARED_LARGE);
+    let rb_b = byt(LIVE_READBACK);
+    let gu_b = byt(LIVE_GPU_UPLOAD);
+    let uav_b = byt(LIVE_DEFAULT_UAV);
+    let ar_b = byt(LIVE_ALIASED_REGION);
+    let as_b = byt(LIVE_ALIASED_SECTION);
+
+    let tracked_nonlocal = up_b + sh_b + rb_b + ar_b + as_b;
+    let unaccounted = nonlocal_use as i64 - tracked_nonlocal as i64;
+
+    let [pool_tex_mb, pool_stg_mb] = crate::pool::memory();
+    let host_tex_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
+    let host_tex_b = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
+    let placed_tex_n = crate::resource::placed_textures_count();
+    let [card_buf_b, bvh_b] = crate::shadow::vram_breakdown();
+    let plain_b = crate::shadow::plain_committed_bytes();
+    let lists_alive = ALIVE[0].load(Ordering::Relaxed);
+    let scratch_b = ALIVE[2].load(Ordering::Relaxed);
+    let spare_b = ALIVE[4].load(Ordering::Relaxed);
+    let other_up_b = ALIVE[7].load(Ordering::Relaxed);
+    let kept = crate::pipeline::kept();
+
+    tracing::info!(
+        "shared_mem_breakdown: nonlocal={:.1}/{:.0}MB local={:.1}/{:.0}MB | upload={:.1}MB({}) shared_l0={:.1}MB({}; <1M:{:.1}/{}, 1-16M:{:.1}/{}, >=16M:{:.1}/{}) readback={:.1}MB({}) aliased_reg={:.1}MB({}) aliased_sec={:.1}MB({}) tracked_nl={:.1}MB unacct_nl={:+.1}MB | gpu_upload={:.1}MB({}) default_uav={:.1}MB({}) pool_tex={}MB pool_stg={}MB host_tex={:.1}MB({}) placed_tex={} card_buf={:.1}MB bvh={:.1}MB plain={:.1}MB lists={} scratch={:.1}MB(spare={:.1}MB) other_up={:.1}MB pipe_cont={:.1}MB pipe_trans={:.1}MB pipe_lib={:.1}MB",
+        mb(nonlocal_use),
+        mb(nonlocal_budget),
+        mb(local_use),
+        mb(local_budget),
+        mb(up_b),
+        cnt(LIVE_UPLOAD),
+        mb(sh_b),
+        sh_n,
+        mb(sh_sm_b),
+        cnt(LIVE_SHARED_SMALL),
+        mb(sh_md_b),
+        cnt(LIVE_SHARED_MED),
+        mb(sh_lg_b),
+        cnt(LIVE_SHARED_LARGE),
+        mb(rb_b),
+        cnt(LIVE_READBACK),
+        mb(ar_b),
+        cnt(LIVE_ALIASED_REGION),
+        mb(as_b),
+        cnt(LIVE_ALIASED_SECTION),
+        mb(tracked_nonlocal),
+        unaccounted as f64 / (1024.0 * 1024.0),
+        mb(gu_b),
+        cnt(LIVE_GPU_UPLOAD),
+        mb(uav_b),
+        cnt(LIVE_DEFAULT_UAV),
+        pool_tex_mb,
+        pool_stg_mb,
+        mb(host_tex_b),
+        host_tex_n,
+        placed_tex_n,
+        mb(card_buf_b),
+        mb(bvh_b),
+        mb(plain_b),
+        lists_alive,
+        mb(scratch_b),
+        mb(spare_b),
+        mb(other_up_b),
+        mb(kept[1]),
+        mb(kept[3]),
+        mb(kept[4]),
+    );
+}
 
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
@@ -11468,7 +11679,11 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                let b = buffer?;
+                track_d3d12_resource(&b, LIVE_READBACK, size.max(1));
+                Some(b)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -11522,7 +11737,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                track_d3d12_resource(&b, LIVE_UPLOAD, size.max(1));
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -11832,6 +12051,13 @@ impl Meter {
                 return;
             }
                 telemetry::os_health_line();
+                if mem_breakdown_on() {
+                    if let Some(h) = host() {
+                        h.log_video_memory("periodic");
+                    }
+                    log_shared_mem_breakdown();
+                    crate::descriptor::views_line();
+                }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -12643,7 +12869,19 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                let sz = size.max(1);
+                let bucket = if sz < (1 << 20) {
+                    LIVE_SHARED_SMALL
+                } else if sz < (16 << 20) {
+                    LIVE_SHARED_MED
+                } else {
+                    LIVE_SHARED_LARGE
+                };
+                track_d3d12_resource(&b, bucket, sz);
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -12753,7 +12991,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let b = buffer?;
+                track_d3d12_resource(&b, LIVE_GPU_UPLOAD, size.max(1));
+                Some((b, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -12813,7 +13055,11 @@ impl Host {
             .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_buffer(&self.device, b)))
             .and_then(|()| mapped_buffer(&self.device));
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                let b = buffer?;
+                track_d3d12_resource(&b, LIVE_DEFAULT_UAV, size.max(1));
+                Some(b)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
@@ -14425,6 +14671,29 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         ];
         super::merge_ask_ranges(&mut ranges);
         assert_eq!(ranges, vec![(100, 280), (300, 450)]);
+    }
+
+    #[test]
+    fn d3d12_live_byte_tracker_increments_and_decrements_on_drop() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::ID3D12Object;
+        use windows::core::Interface;
+        let Some(host) = super::host() else { return };
+        let before_n = super::D3D12_LIVE_COUNT[super::LIVE_READBACK].load(Ordering::Relaxed);
+        let before_b = super::D3D12_LIVE_BYTES[super::LIVE_READBACK].load(Ordering::Relaxed);
+        let size = 65536u64;
+        {
+            let buf = host.read_back_buffer(size).expect("read_back_buffer");
+            if !super::mem_breakdown_on() {
+                let obj = buf.cast::<ID3D12Object>().expect("ID3D12Object");
+                super::track_d3d12_object(&obj, super::LIVE_READBACK, size);
+            }
+            assert!(super::D3D12_LIVE_COUNT[super::LIVE_READBACK].load(Ordering::Relaxed) >= before_n + 1);
+            assert!(super::D3D12_LIVE_BYTES[super::LIVE_READBACK].load(Ordering::Relaxed) >= before_b + size);
+            drop(buf);
+        }
+        assert_eq!(super::D3D12_LIVE_COUNT[super::LIVE_READBACK].load(Ordering::Relaxed), before_n);
+        assert_eq!(super::D3D12_LIVE_BYTES[super::LIVE_READBACK].load(Ordering::Relaxed), before_b);
     }
 }
 

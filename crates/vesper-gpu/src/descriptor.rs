@@ -1510,6 +1510,10 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// Live table entry counts by kind (maintained O(1) on insert/forget).
+    live_constants: usize,
+    live_placed: usize,
+    live_other: usize,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1523,6 +1527,9 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    live_constants: 0,
+    live_placed: 0,
+    live_other: 0,
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1560,6 +1567,10 @@ fn inline() -> bool {
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Views that fell back to the table while inline encoding is enabled:
+/// `[constant_unencodable, placed_addr_hi, placed_shapes_full]`.
+static FALLBACK_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1668,6 +1679,11 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                match view {
+                    View::Constant(..) => self.live_constants += 1,
+                    View::Placed(..) => self.live_placed += 1,
+                    _ => self.live_other += 1,
+                }
                 self.index.insert(view, i);
                 i
             }
@@ -1687,6 +1703,7 @@ fn words_for(view: View) -> [u32; 2] {
                     NAMED_WHOLE[0].fetch_add(1, Relaxed);
                     return words;
                 }
+                FALLBACK_VIEWS[0].fetch_add(1, Relaxed);
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
@@ -1698,6 +1715,9 @@ fn words_for(view: View) -> [u32; 2] {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
+                    FALLBACK_VIEWS[2].fetch_add(1, Relaxed);
+                } else {
+                    FALLBACK_VIEWS[1].fetch_add(1, Relaxed);
                 }
             }
             _ => {}
@@ -1726,6 +1746,37 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// record, or all of them with `VESPER_VIEW_INLINE=0`), the shapes of
 /// placed views kept, and the views named whole in their records since the
 /// start: constant buffer views, views of placed memory.
+#[cfg(windows)]
+pub(crate) fn views_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(views) = VIEWS.try_read() else {
+        return;
+    };
+    let each = size_of::<(View, u32)>() as u64;
+    let shape = size_of::<Shape>() as u64;
+    let est_bytes = views.list.capacity() as u64 * each
+        + views.index.len() as u64 * each * 3 / 2
+        + views.shapes.capacity() as u64 * shape
+        + views.shape_index.len() as u64 * shape * 3 / 2;
+    tracing::info!(
+        "descriptor_views: list={} free={} index={} by_res={} shapes={} est={:.1}MB live_const={} live_placed={} live_other={} inline_const={} inline_placed={} fb_const={} fb_placed_addr={} fb_placed_shape_full={}",
+        views.list.len(),
+        views.free.len(),
+        views.index.len(),
+        views.by_resource.len(),
+        views.shapes.len(),
+        est_bytes as f64 / (1024.0 * 1024.0),
+        views.live_constants,
+        views.live_placed,
+        views.live_other,
+        NAMED_WHOLE[0].load(Relaxed),
+        NAMED_WHOLE[1].load(Relaxed),
+        FALLBACK_VIEWS[0].load(Relaxed),
+        FALLBACK_VIEWS[1].load(Relaxed),
+        FALLBACK_VIEWS[2].load(Relaxed),
+    );
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1898,7 +1949,13 @@ pub(crate) fn forget(resource: usize) {
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
-        views.index.remove(&view);
+        if views.index.remove(&view).is_some() {
+            match view {
+                View::Constant(..) => views.live_constants = views.live_constants.saturating_sub(1),
+                View::Placed(..) => views.live_placed = views.live_placed.saturating_sub(1),
+                _ => views.live_other = views.live_other.saturating_sub(1),
+            }
+        }
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
