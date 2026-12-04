@@ -1934,7 +1934,7 @@ impl Staging {
                 }
                 last.gpu_seeded = true;
             }
-            if guard_zero_flips() {
+            if self.once.load(std::sync::atomic::Ordering::Relaxed) || guard_zero_flips() {
                 let (fp, all_zero) = fingerprint_and_zero(tiled);
                 self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
                 self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);
@@ -1973,7 +1973,7 @@ impl Staging {
         }
         // Publish dirty only after `detiled` and every texel in `self.data`
         // have been written so a prelude upload never reads half-detiled bytes.
-        if guard_zero_flips() {
+        if self.once.load(std::sync::atomic::Ordering::Relaxed) || guard_zero_flips() {
             let (fp, all_zero) = fingerprint_and_zero(tiled);
             self.detiled_print.store(fp, std::sync::atomic::Ordering::Release);
             self.detiled_zero.store(all_zero, std::sync::atomic::Ordering::Release);

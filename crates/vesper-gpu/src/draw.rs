@@ -3960,16 +3960,15 @@ impl State {
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
-                    if crate::texture::guard_zero_flips()
-                        && let Some(ahead) = &ahead
-                    {
+                    if let Some(ahead) = &ahead {
                         use crate::texture::ahead::Taken;
                         let (Taken::New(job) | Taken::Known(job)) = ahead;
                         let job_clone = job.clone();
                         job.then(move || {
                             let (fp, is_zero) = job_clone.detiled_fingerprint();
-                            if (fp != 0 && fp != print) || is_zero {
-                                let fast_due = is_zero.then(|| crate::frame::current() + 4);
+                            let guard_zero = crate::texture::guard_zero_flips();
+                            if (fp != 0 && fp != print) || (guard_zero && is_zero) {
+                                let fast_due = (guard_zero && is_zero).then(|| crate::frame::current() + 4);
                                 crate::descriptor::host::update_recheck_print(
                                     index,
                                     write,
