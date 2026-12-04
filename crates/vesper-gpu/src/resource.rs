@@ -1439,11 +1439,14 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
     KNOWN.with(|known| {
-        *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
-            let whole = placed_bytes(desc)?;
+        *known.borrow_mut().entry((key, first)).or_insert_with(|| {
+            let whole = placed_bytes(&key)?;
             // SAFETY: 56 bytes in the description's layout.
-            let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let d = unsafe { key.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
                 return Some(whole);
             };
