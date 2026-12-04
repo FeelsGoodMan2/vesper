@@ -67,11 +67,12 @@
 //! [`SWEEP`] frames.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use vesper_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
@@ -83,6 +84,133 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+/// Slices in the unified reserved BVH arena (`31 × 64 MiB = 1,984 MiB < 2 GiB`,
+/// strictly `< i32::MAX` and above default `VESPER_BVH_MAX_MB = 1792 MiB`).
+const RESERVED_ARENA_SLICES: usize = 31;
+const RESERVED_ARENA_BYTES: u64 = RESERVED_ARENA_SLICES as u64 * ARENA;
+/// 64 KiB tiles per 64 MiB arena slice.
+const TILES_PER_ARENA: u32 = (ARENA / PAGE) as u32;
+
+/// Whether all BVH arenas share one unified `CreateReservedResource` tiled
+/// buffer (`copy = 1`) backed lazily by 64 MiB `ID3D12Heap`s (`VESPER_RESERVED_ARENA=0`
+/// restores legacy per-64 MiB committed arenas).
+fn reserved_arena_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_RESERVED_ARENA").is_none_or(|v| v != "0"))
+}
+
+struct PendingTileMap {
+    resource: ID3D12Resource,
+    start_tile: u32,
+    tile_count: u32,
+    heap: ID3D12Heap,
+}
+
+static HAS_PENDING_TILE_MAPS: AtomicBool = AtomicBool::new(false);
+static PENDING_TILE_MAPS: LazyLock<Mutex<Vec<PendingTileMap>>> = LazyLock::new(Mutex::default);
+
+/// Lock-free check for pending reserved-arena `UpdateTileMappings` work.
+#[inline]
+pub(crate) fn has_pending_tile_mappings() -> bool {
+    HAS_PENDING_TILE_MAPS.load(Ordering::Acquire)
+}
+
+/// Applies all queued `UpdateTileMappings` calls on `queue`.
+/// Caller must hold exclusive access to `queue` (e.g. `QUEUE_ORDER` on `vesper-submit`)
+/// and invoke this before `ExecuteCommandLists`.
+pub(crate) fn flush_tile_mappings(queue: &ID3D12CommandQueue) {
+    if !HAS_PENDING_TILE_MAPS.load(Ordering::Acquire) {
+        return;
+    }
+    let maps = {
+        let mut pending = PENDING_TILE_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            HAS_PENDING_TILE_MAPS.store(false, Ordering::Release);
+            return;
+        }
+        HAS_PENDING_TILE_MAPS.store(false, Ordering::Release);
+        std::mem::take(&mut *pending)
+    };
+    for m in maps {
+        let coord = D3D12_TILED_RESOURCE_COORDINATE {
+            X: m.start_tile,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let size = D3D12_TILE_REGION_SIZE {
+            NumTiles: m.tile_count,
+            UseBox: false.into(),
+            Width: m.tile_count,
+            Height: 1,
+            Depth: 1,
+        };
+        let range_flags = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_offset = 0u32;
+        let range_tile_count = m.tile_count;
+        // SAFETY: `m.resource` is a live reserved buffer covering `start_tile..start_tile+tile_count`,
+        // `m.heap` is a live 64 MiB DEFAULT buffer heap, and caller has exclusive access to `queue`.
+        unsafe {
+            queue.UpdateTileMappings(
+                &m.resource,
+                1,
+                Some(&coord),
+                Some(&size),
+                &m.heap,
+                1,
+                Some(&range_flags),
+                Some(&heap_offset),
+                Some(&range_tile_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+    }
+}
+
+struct ReservedArena {
+    /// Copy index in `Memory::copies` (guaranteed `0`, directory entry `1`).
+    copy: usize,
+    /// Base CPU address of the lazy `Plain` virtual mapping.
+    base_cpu: usize,
+    /// Backing 64 MiB `ID3D12Heap`s mapped to consecutive 1,024-tile ranges.
+    heaps: Vec<ID3D12Heap>,
+}
+
+impl Drop for ReservedArena {
+    fn drop(&mut self) {
+        let bytes = self.heaps.len() as u64 * ARENA;
+        if bytes > 0 {
+            crate::shadow::release_by_address_card_bytes(bytes);
+        }
+    }
+}
+
+fn create_reserved_uav_buffer(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: valid D3D12 reserved buffer descriptor in `COMMON` state.
+    let res = unsafe {
+        device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+    };
+    match res {
+        Ok(()) => resource,
+        Err(e) => {
+            tracing::warn!(error = %e, bytes, "CreateReservedResource failed for unified BVH arena; using per-64MiB arenas");
+            None
+        }
+    }
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (default 1.5 GiB via `VESPER_BVH_MAX_MB`; up to 3 GiB).
@@ -118,11 +246,10 @@ fn reclaim_cooldown_due(frame: u64, next_frame: u64) -> bool {
 }
 
 fn reclaim_next_allowed(frame: u64, held_after: usize, cap: usize) -> u64 {
-    if frame == u64::MAX {
+    if frame == u64::MAX || held_after < cap {
         return 0;
     }
-    let step = if held_after < cap { 1 } else { RECLAIM_BACKOFF_FRAMES };
-    frame.saturating_add(step)
+    frame.saturating_add(RECLAIM_BACKOFF_FRAMES)
 }
 /// Bit 0 of a 64-bit host GPU VA entry in `SLOT_MEMORY_VAS`: set when `page + 1`
 /// is mapped at `va + PAGE` (contiguous in GPU VA space), letting hardware BVH
@@ -249,6 +376,9 @@ struct Memory {
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
     arenas: Vec<(usize, usize)>,
+    /// Unified `1,984 MiB` reserved BVH arena (`copy = 0`, directory entry `1`),
+    /// backed lazily by 64 MiB `ID3D12Heap`s mapped via `UpdateTileMappings`.
+    reserved_arena: Option<ReservedArena>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -435,7 +565,7 @@ impl Memory {
         });
         DIR_PTR.store(entries as usize, Ordering::Release);
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
-        Some(Memory {
+        let mut mem = Memory {
             directory: (entries, directory),
             vas,
             faults: (faults, data.cast::<u32>(), gpu),
@@ -444,6 +574,7 @@ impl Memory {
             title_copies: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
+            reserved_arena: None,
             pages: HashMap::new(),
             order: Vec::new(),
             sweep: 0,
@@ -470,7 +601,30 @@ impl Memory {
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
             trace: Default::default(),
-        })
+        };
+        if reserved_arena_on()
+            && let Some(buf) = create_reserved_uav_buffer(&host.device, RESERVED_ARENA_BYTES)
+            && let Some(shadow) = crate::shadow::owned_by_address_reserved(
+                buf,
+                RESERVED_ARENA_BYTES,
+                "title memory by address: reserved arena",
+            )
+        {
+            let base_cpu = shadow.data_ptr() as usize;
+            if let Some(copy_idx) = mem.number(shadow, true) {
+                tracing::info!(
+                    mb = RESERVED_ARENA_BYTES >> 20,
+                    copy = copy_idx + 1,
+                    "title memory by address: unified reserved BVH arena ready"
+                );
+                mem.reserved_arena = Some(ReservedArena {
+                    copy: copy_idx,
+                    base_cpu,
+                    heaps: Vec::new(),
+                });
+            }
+        }
+        Some(mem)
     }
 
     /// The directory's entry of `page`.
@@ -812,8 +966,8 @@ impl Memory {
     /// (`>= COLD_FRAMES`) non-packed pages, backing off for
     /// [`RECLAIM_BACKOFF_FRAMES`] when still at `cap`.
     fn reclaim_for_room(&mut self, cap: usize) {
-        const MAX_PACKED_INSPECT: usize = 256;
-        const MAX_INSPECT: usize = 512;
+        const MAX_PACKED_INSPECT: usize = 512;
+        const MAX_INSPECT: usize = 2048;
         const MAX_FREE: usize = 512;
         self.drain_retiring();
         if self.pages.len() < cap {
@@ -907,9 +1061,60 @@ impl Memory {
         }
     }
 
-    /// Another arena's pages, backed directly by `Card::staging` via
-    /// `owned_by_address` with no duplicate `upload::reserve` or write-watch.
+    /// Another arena's pages, backed by the unified reserved BVH arena when
+    /// active (one `64 MiB` `ID3D12Heap` slice mapped via `UpdateTileMappings`),
+    /// or falling back to per-64 MiB `owned_by_address` arenas.
     fn another(&mut self) -> bool {
+        if let Some(ref mut ra) = self.reserved_arena
+            && ra.heaps.len() < RESERVED_ARENA_SLICES
+            && let Some(host) = host()
+            && crate::shadow::reserve_by_address_card_bytes(ARENA)
+        {
+            let mut heap: Option<ID3D12Heap> = None;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: ARENA,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 64 << 10,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            // SAFETY: valid 64 MiB DEFAULT buffer heap descriptor.
+            let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            if let Ok(()) = made
+                && let Some(heap) = heap
+            {
+                crate::host::set_residency_priority(
+                    &host.device,
+                    &heap,
+                    D3D12_RESIDENCY_PRIORITY_HIGH,
+                );
+                let slice_idx = ra.heaps.len();
+                let copy = ra.copy;
+                let slice_cpu = ra.base_cpu + slice_idx * (ARENA as usize);
+                {
+                    let mut pending = PENDING_TILE_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.push(PendingTileMap {
+                        resource: self.copies[copy].buffer.clone(),
+                        start_tile: (slice_idx as u32) * TILES_PER_ARENA,
+                        tile_count: TILES_PER_ARENA,
+                        heap: heap.clone(),
+                    });
+                    HAS_PENDING_TILE_MAPS.store(true, Ordering::Release);
+                }
+                ra.heaps.push(heap);
+                self.arenas.push((copy, slice_cpu));
+                // The lowest first.
+                self.free.extend(
+                    (0..(ARENA / PAGE) as usize)
+                        .rev()
+                        .map(|i| (copy, slice_cpu + i * PAGE as usize)),
+                );
+                return true;
+            }
+            crate::shadow::release_by_address_card_bytes(ARENA);
+        }
         let idx = self.arenas.len();
         let Some(shadow) = crate::shadow::owned_by_address(ARENA, &format!("title memory by address: arena {idx}")) else {
             return false;
@@ -969,8 +1174,8 @@ impl Memory {
         }
     }
 
-    /// Looks at some of the pages and packed structures again, reclaiming
-    /// genuinely unmapped title pages (never cold-evicting committed pages
+    /// Checks a rolling `1 / SWEEP` slice of held pages and packed structures,
+    /// retiring unmapped pages (without evicting live pages by age alone
     /// during normal sweeps, preventing brief black-silhouette flashes on live
     /// characters/meshes) and batching live pages into coalesced `watch::writes`
     /// queries.
@@ -2229,14 +2434,15 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
+            for &(n, slice_at) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
+                let src_offset = slice_at as u64 - self.copies[n].span().0;
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, src_offset, ARENA);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
@@ -2350,7 +2556,7 @@ mod tests {
         assert!(!reclaim_cooldown_due(99, 100));
         assert!(reclaim_cooldown_due(100, 100));
 
-        assert_eq!(reclaim_next_allowed(100, 200, 256), 101);
+        assert_eq!(reclaim_next_allowed(100, 200, 256), 0);
         assert_eq!(reclaim_next_allowed(100, 256, 256), 100 + RECLAIM_BACKOFF_FRAMES);
         assert_eq!(reclaim_next_allowed(100, 270, 256), 100 + RECLAIM_BACKOFF_FRAMES);
         assert_eq!(reclaim_next_allowed(u64::MAX, 256, 256), 0);
@@ -2476,5 +2682,130 @@ mod tests {
 
         // No-op call with empty ranges never panics even when `MEMORY` is None.
         super::evict_unmapped(&[]);
+    }
+
+    #[test]
+    fn reserved_arena_tile_mapping_uav_and_copy_pass_d3d12_debug_layer() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(reserved) = super::create_reserved_uav_buffer(&host.device, super::RESERVED_ARENA_BYTES) else {
+            return;
+        };
+        let gpu_va = unsafe { reserved.GetGPUVirtualAddress() };
+        assert_ne!(gpu_va, 0, "reserved buffer must have non-zero GPU VA");
+        assert_eq!(gpu_va & 0xFFFF, 0, "reserved buffer GPU VA must be 64 KiB aligned");
+
+        // Allocate two 64 MiB DEFAULT buffer heaps and map tiles across the 64 MiB boundary.
+        let mut heaps: Vec<ID3D12Heap> = Vec::new();
+        for slice in 0..2u32 {
+            let mut heap: Option<ID3D12Heap> = None;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: super::ARENA,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 64 << 10,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("CreateHeap 64 MiB");
+            let heap = heap.expect("heap");
+            crate::host::set_residency_priority(&host.device, &heap, D3D12_RESIDENCY_PRIORITY_HIGH);
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            {
+                let mut pending = super::PENDING_TILE_MAPS.lock().unwrap_or_else(|e| e.into_inner());
+                pending.push(super::PendingTileMap {
+                    resource: reserved.clone(),
+                    start_tile: slice * super::TILES_PER_ARENA,
+                    tile_count: super::TILES_PER_ARENA,
+                    heap: heap.clone(),
+                });
+                super::HAS_PENDING_TILE_MAPS.store(true, Ordering::Release);
+            }
+            heaps.push(heap);
+        }
+
+        // Verify a full 1,984 MiB Raw R32_TYPELESS UAV is accepted by D3D12 + debug layer.
+        let desc_heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("CreateDescriptorHeap");
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: (super::RESERVED_ARENA_BYTES / 4) as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                &reserved,
+                None::<&ID3D12Resource>,
+                Some(&uav_desc),
+                desc_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+        }
+
+        // Copy 128 bytes spanning the 64 MiB boundary (ARENA - 64 .. ARENA + 64) and read back.
+        let (upload, up_ptr) = host.shared_buffer(256).expect("upload buffer");
+        let (readback, rb_ptr) = host.shared_buffer(256).expect("readback buffer");
+        let pattern: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), up_ptr, 128);
+            std::ptr::write_bytes(rb_ptr, 0, 128);
+        }
+
+        let list = host.new_list().expect("new_list");
+        let boundary_off = super::ARENA - 64;
+        let transition = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: unsafe { std::mem::transmute_copy(res) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }
+        };
+        unsafe {
+            list.list.CopyBufferRegion(&reserved, boundary_off, &upload, 0, 128);
+            list.list.ResourceBarrier(&[transition(
+                &reserved,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, 0, &reserved, boundary_off, 128);
+            list.list.ResourceBarrier(&[transition(
+                &reserved,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        list.close();
+
+        let got = unsafe { std::slice::from_raw_parts(rb_ptr, 128) };
+        assert_eq!(got, &pattern[..], "copy across 64 MiB tile boundary must match byte-for-byte");
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer must report zero errors");
+        drop(heaps);
     }
 }

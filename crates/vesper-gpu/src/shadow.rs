@@ -458,6 +458,9 @@ pub(crate) struct Shadow {
     /// Backed by [`BY_ADDRESS_CARD_BYTES`] (`owned_by_address` / `by_address`)
     /// rather than [`WINDOW_CARD_BYTES`].
     by_address: bool,
+    /// Backed by a `CreateReservedResource` tiled buffer whose VRAM heaps are
+    /// accounted slice-by-slice via [`reserve_by_address_card_bytes`].
+    reserved_backed: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -480,6 +483,9 @@ pub(crate) struct Shadow {
     /// Lock-free mirror of [`Shadow::gpu_only`] promotion: when true, GPU writes
     /// skip compare, fetch, and merge until a CPU read demotes it.
     gpu_only_skip: std::sync::atomic::AtomicBool,
+    /// Set on first [`Shadow::writing`] call so `take_card_dirty` skips
+    /// `Card::sent` tracking for read-only carded copies that never receive GPU writes.
+    ever_gpu_written: std::sync::atomic::AtomicBool,
     /// Pinned for CPU readback (e.g., BVH compacted-size scratch buffers);
     /// never promoted to `gpu_only_skip`.
     readback_pinned: std::sync::atomic::AtomicBool,
@@ -1115,7 +1121,7 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64) -> Vec<(usi
             return Vec::new();
         }
         let ranges = joined(std::mem::take(&mut *dirty));
-        if relay() {
+        if relay() && shadow.ever_gpu_written.load(Ordering::Acquire) {
             let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
             sent.forget(fetched);
             sent.note_joined(sent_as, ranges.clone());
@@ -1124,15 +1130,17 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64) -> Vec<(usi
     };
     if !ranges.is_empty() && gpu_only::on() {
         let wc_noncoherent = shadow.is_wc_noncoherent_gpu_pool();
-        let mut tracker = shadow.gpu_only.lock().unwrap_or_else(|e| e.into_inner());
-        let mut demoted = false;
-        for &(from, to) in &ranges {
-            demoted |= tracker.note_cpu_write_with(from, to - from, wc_noncoherent);
-        }
-        if demoted {
-            shadow.gpu_only_skip.store(false, Ordering::Release);
-            shadow.mark_card_before_stale();
-            gpu_only::GPU_ONLY_STATS[1].fetch_add(1, Ordering::Relaxed);
+        if !(wc_noncoherent && gpu_only::mode() >= 2) {
+            let mut tracker = shadow.gpu_only.lock().unwrap_or_else(|e| e.into_inner());
+            let mut demoted = false;
+            for &(from, to) in &ranges {
+                demoted |= tracker.note_cpu_write_with(from, to - from, wc_noncoherent);
+            }
+            if demoted {
+                shadow.gpu_only_skip.store(false, Ordering::Release);
+                shadow.mark_card_before_stale();
+                gpu_only::GPU_ONLY_STATS[1].fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     ranges
@@ -3759,7 +3767,9 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if by_address {
-                BY_ADDRESS_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if !self.reserved_backed {
+                    BY_ADDRESS_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -4550,6 +4560,7 @@ impl Shadow {
             card: None,
             window: false,
             by_address: false,
+            reserved_backed: false,
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -4557,6 +4568,7 @@ impl Shadow {
             weak: std::sync::OnceLock::new(),
             gpu_only: Mutex::default(),
             gpu_only_skip: Default::default(),
+            ever_gpu_written: Default::default(),
             readback_pinned: Default::default(),
             unmapped: std::sync::atomic::AtomicBool::new(false),
             xmem_gen: AtomicU64::new(0),
@@ -4684,14 +4696,15 @@ impl Shadow {
         if self.place.is_some() || self.is_gpu_readonly() {
             return;
         }
-        self.promote_from_direct_title();
+        self.ever_gpu_written.store(true, Ordering::Release);
         let range = (address, address + len);
         // If this buffer already promoted to GPU-only (and is not coherent),
-        // skip compare/fetch/merge.
+        // skip compare/fetch/merge without committing a Plain CPU mirror.
         if gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool() {
             gpu_only::note_skipped(len as u64);
             return;
         }
+        self.promote_from_direct_title();
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
@@ -5723,6 +5736,9 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        // Release `self.copied` before `take_all` so `take_landed`/`promote_from_direct_title`
+        // cannot self-deadlock on `self.copied` and parallel `wide_each_nested` never holds it.
+        drop(copied);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
         if crate::watch::light() {
@@ -7957,6 +7973,83 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
     }
 }
 
+fn by_address_card_cap() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VESPER_MEMORY_CARD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    })
+}
+
+/// Reserves `len` bytes against the by-address VRAM budget (`VESPER_MEMORY_CARD_MB`
+/// and `has_by_address_vram_room`) for one backing heap of a unified reserved arena.
+pub(crate) fn reserve_by_address_card_bytes(len: u64) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    if !cards() || !host.card_ready() {
+        return false;
+    }
+    if !has_by_address_vram_room(host, len) {
+        return false;
+    }
+    let most = by_address_card_cap();
+    if BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
+        true
+    } else {
+        BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        false
+    }
+}
+
+/// Releases `len` bytes previously reserved by [`reserve_by_address_card_bytes`].
+pub(crate) fn release_by_address_card_bytes(len: u64) {
+    BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+}
+
+/// Wraps a `CreateReservedResource` tiled UAV buffer as a Vesper-owned by-address
+/// arena shadow backed by lazy `Plain` virtual memory (0 bytes initial commit).
+/// Backing VRAM heaps are accounted slice-by-slice via [`reserve_by_address_card_bytes`].
+pub(crate) fn owned_by_address_reserved(
+    buffer: ID3D12Resource,
+    len: u64,
+    label: &str,
+) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    if !cards() || !host.card_ready() || !crate::host::sends_own() || crate::host::upcheck::on() {
+        return None;
+    }
+    let plain = Plain::new(len as usize)?;
+    let data = plain.ptr;
+    crate::host::name(&buffer, || label.to_owned());
+    let start = data as u64;
+    // SAFETY: a live reserved buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if gpu == 0 || gpu & 0xFFFF != 0 {
+        return None;
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.by_address = true;
+    shadow.reserved_backed = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging: None,
+        plain: Some(plain),
+        before: std::sync::OnceLock::new(),
+        before_stale: Default::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        size: len,
+    });
+    let shadow = wrap_shadow(shadow);
+    register_carded(&shadow);
+    Some(shadow)
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -9290,6 +9383,7 @@ mod track2_tests {
 
     #[test]
     fn sparse_plain_commits_lazily_and_tracks_bytes() {
+        let _lock = PLAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = plain_committed_bytes();
         let plain = Plain::new(4 * PLAIN_PAGE).expect("Plain::new");
         // Upfront reservation commits zero bytes.
@@ -9361,8 +9455,12 @@ mod track2_tests {
         assert_eq!(&host_b[128..132], &[1, 2, 3, 4]);
     }
 
+    /// Serializes `track2_tests` that inspect global `PLAIN_COMMIT_BYTES` or `CARDED`.
+    static PLAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn direct_title_card_skips_plain_commit_until_promoted() {
+        let _lock = PLAIN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut title = vec![0u8; 3 * PLAIN_PAGE];
         for (i, b) in title[..PLAIN_PAGE].iter_mut().enumerate() {
             *b = ((i * 7 + 3) & 0xFF) as u8;

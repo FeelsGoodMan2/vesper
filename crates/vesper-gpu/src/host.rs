@@ -1938,6 +1938,8 @@ pub(crate) struct HostList {
     /// With `VESPER_GPU_TIMINGS=1`: release-safe coalesced GPU timestamp
     /// spans for this list (never allocated when off).
     timings: OnceLock<Option<gpu_timings::ListTimer>>,
+    /// Title command-list kind (`0=DIRECT, 1=BUNDLE, 2=COMPUTE, 3=COPY`).
+    title_kind: std::sync::atomic::AtomicU8,
     /// With `VESPER_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -5357,6 +5359,7 @@ impl Host {
                 open: std::sync::atomic::AtomicBool::new(true),
                 _alive: Counted::new(),
                 timings: OnceLock::new(),
+                title_kind: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7130,29 +7133,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VESPER_ASK_ONCE`): per copy, the ranges a flush can refresh.
         if crate::watch::once() {
-            let mut spans: ByCopy<RefreshRanges> = ByCopy::default();
-            let mut ranges: Vec<(usize, usize)> = Vec::new();
-            for list in runs {
-                let deferred = list.deferred();
-                if deferred.ask_ranges_ready {
-                    ranges.extend_from_slice(&deferred.ask_ranges);
-                } else {
-                    for step in &deferred.copies {
-                        if let Step::Refresh(shadow, address, len) = step
-                            && shadow.asked_ahead()
-                        {
-                            spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().add(*address, *address + *len);
-                        }
-                    }
-                }
-            }
-            if !spans.is_empty() {
-                ranges.reserve(spans.len());
-                for r in spans.values() {
-                    ranges.extend_from_slice(r.spans());
-                }
-            }
-            drop(spans);
+            let ranges = gather_ask_ranges(runs);
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -7492,6 +7473,12 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        if crate::memory::has_pending_tile_mappings() {
+            let _tile_order = card_order
+                .is_none()
+                .then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::memory::flush_tile_mappings(&self.queue);
+        }
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -8984,11 +8971,15 @@ impl HostList {
         }
     }
 
+    pub(crate) fn set_title_kind(&self, kind: u32) {
+        self.title_kind.store(kind.min(3) as u8, Ordering::Relaxed);
+    }
+
     fn harvest_timings(&self) {
         if let Some(Some(timer)) = self.timings.get()
             && let Some(h) = host()
         {
-            timer.harvest(h.timestamp_frequency());
+            timer.harvest(h.timestamp_frequency(), self.title_kind.load(Ordering::Relaxed));
         }
     }
 
@@ -9804,6 +9795,50 @@ impl HostList {
 fn next_epoch_base() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     (NEXT.fetch_add(1, Ordering::Relaxed) << 32) | 1
+}
+
+/// Collects and deduplicates all write-watch ranges across `runs` via sort +
+/// in-place interval union merge (no intermediate `ByCopy<RefreshRanges>` map).
+fn gather_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        if deferred.ask_ranges_ready {
+            ranges.extend_from_slice(&deferred.ask_ranges);
+        } else {
+            for step in &deferred.copies {
+                if let Step::Refresh(shadow, address, len) = step
+                    && shadow.asked_ahead()
+                    && *len > 0
+                {
+                    ranges.push((*address, *address + *len));
+                }
+            }
+        }
+    }
+    merge_ask_ranges(&mut ranges);
+    ranges
+}
+
+fn merge_ask_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(s, e)| s < e);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut w = 0usize;
+    for i in 1..ranges.len() {
+        let (s, e) = ranges[i];
+        if s <= ranges[w].1 {
+            if e > ranges[w].1 {
+                ranges[w].1 = e;
+            }
+        } else {
+            w += 1;
+            ranges[w] = (s, e);
+        }
+    }
+    ranges.truncate(w + 1);
 }
 
 /// A table by a copy's address.
@@ -14375,6 +14410,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::batches_used_count(32), 4);
         assert_eq!(super::batches_used_count(33), 5);
         assert_eq!(super::batches_used_count(36), 8);
+    }
+
+    #[test]
+    fn gather_ask_ranges_merges_overlapping_and_adjacent_intervals() {
+        let mut ranges = vec![
+            (300, 400),
+            (100, 200),
+            (150, 250),
+            (250, 280),
+            (500, 500),
+            (600, 550),
+            (350, 450),
+        ];
+        super::merge_ask_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(100, 280), (300, 450)]);
     }
 }
 

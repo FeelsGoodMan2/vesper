@@ -536,6 +536,7 @@ fn cut(this: This, wait: ValueWait) {
         tracing::info!(parts, "a list is cut at a wait for a memory value");
     }
     // SAFETY: disjoint fields `host`, `gate`, `earlier` on uniquely recorded list.
+    fresh.set_title_kind(unsafe { (*list_ptr).kind });
     if let Some(done) = unsafe { (*list_ptr).host.replace(fresh) } {
         let waits = unsafe { std::mem::replace(&mut (*list_ptr).gate, vec![wait]) };
         unsafe { (*list_ptr).earlier.push(Part { waits, host: done }) };
@@ -608,6 +609,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        fresh.set_title_kind(list.kind);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -683,6 +685,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
+            fresh.set_title_kind((*list).kind);
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
@@ -808,12 +811,18 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         // Thin replay materialization also creates this box. Taking a list
         // already reset after GPU completion preserves its private budget
         // and allocators instead of bypassing the idle pool every replay.
-        host: if thin {
-            None
-        } else if pool_on_create() {
-            fresh_list()
-        } else {
-            new_host_list()
+        host: {
+            let h = if thin {
+                None
+            } else if pool_on_create() {
+                fresh_list()
+            } else {
+                new_host_list()
+            };
+            if let Some(host) = &h {
+                host.set_title_kind(kind);
+            }
+            h
         },
         #[cfg(windows)]
         state: {
@@ -892,10 +901,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    {
+        // SAFETY: the title passes one of our lists.
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        with_state(this, |host, state| {
+            host.reset();
+            host.set_title_kind(kind);
+            state.reset(pipeline);
+        });
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -3887,6 +3901,7 @@ fn value_written(this: This, address: u64, value: u64) {
         };
         current.close();
         // SAFETY: disjoint fields `host`, `gate`, `earlier` on uniquely recorded list.
+        fresh.set_title_kind(unsafe { (*list_ptr).kind });
         if let Some(done) = unsafe { (*list_ptr).host.replace(fresh) } {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.

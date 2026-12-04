@@ -193,7 +193,7 @@ impl ListTimer {
 
     /// Harvests completed GPU timestamps after the list has finished executing
     /// on the GPU (called from `HostList::reset` or `Drop`) and resets span state.
-    pub(crate) fn harvest(&self, freq: u64) {
+    pub(crate) fn harvest(&self, freq: u64, title_kind: u8) {
         let (labels, resolved, submitted) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let labels = std::mem::take(&mut state.labels);
@@ -211,6 +211,7 @@ impl ListTimer {
         let mut agg = AGG.lock().unwrap_or_else(|e| e.into_inner());
         let agg = agg.get_or_insert_with(Aggregator::new);
         let spans = labels.len().min(count.saturating_sub(1));
+        let mut list_ns = 0u64;
         for i in 0..spans {
             let ticks = stamps[i + 1].saturating_sub(stamps[i]);
             let ns = ticks_to_ns(ticks, freq);
@@ -221,16 +222,22 @@ impl ListTimer {
             let cat = categorize(label);
             agg.cat_ns[cat as usize] += ns;
             agg.total_ns += ns;
+            list_ns += ns;
             let entry = agg.by_pso.entry(label.clone()).or_insert((0, 0));
             entry.0 += ns;
             entry.1 += 1;
         }
+        let k = (title_kind as usize).min(3);
+        agg.kind_ns[k] += list_ns;
+        agg.kind_lists[k] += 1;
         agg.lists_harvested += 1;
     }
 }
 
 struct Aggregator {
     cat_ns: [u64; NUM_CATS],
+    kind_ns: [u64; 4],
+    kind_lists: [u64; 4],
     total_ns: u64,
     lists_harvested: u64,
     frames_acc: f64,
@@ -242,6 +249,8 @@ impl Aggregator {
     fn new() -> Self {
         Self {
             cat_ns: [0; NUM_CATS],
+            kind_ns: [0; 4],
+            kind_lists: [0; 4],
             total_ns: 0,
             lists_harvested: 0,
             frames_acc: 0.0,
@@ -275,16 +284,20 @@ pub(crate) fn line(frames: f64) {
             agg.lists_harvested,
             agg.total_ns,
             agg.cat_ns,
+            agg.kind_ns,
+            agg.kind_lists,
             std::mem::take(&mut agg.by_pso),
         );
         agg.cat_ns = [0; NUM_CATS];
+        agg.kind_ns = [0; 4];
+        agg.kind_lists = [0; 4];
         agg.total_ns = 0;
         agg.lists_harvested = 0;
         agg.frames_acc = 0.0;
         agg.last_report = Instant::now();
         snap
     };
-    let (frames_acc, lists, total_ns, cats, by_pso) = snapshot;
+    let (frames_acc, lists, total_ns, cats, kind_ns, kind_lists, by_pso) = snapshot;
     let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
     tracing::info!(
         "gpu timings per frame (VESPER_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, hdr_scrub {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms",
@@ -297,6 +310,17 @@ pub(crate) fn line(frames: f64) {
         to_ms(cats[Cat::IndirectClamp as usize]),
         to_ms(cats[Cat::Epilogue as usize]),
         to_ms(cats[Cat::Other as usize]),
+    );
+    tracing::info!(
+        "gpu timings by title queue kind (D/B/C/Cp): ms {:.2}/{:.2}/{:.2}/{:.2} | lists/f {:.1}/{:.1}/{:.1}/{:.1}",
+        to_ms(kind_ns[0]),
+        to_ms(kind_ns[1]),
+        to_ms(kind_ns[2]),
+        to_ms(kind_ns[3]),
+        kind_lists[0] as f64 / frames_acc,
+        kind_lists[1] as f64 / frames_acc,
+        kind_lists[2] as f64 / frames_acc,
+        kind_lists[3] as f64 / frames_acc,
     );
     let mut ranked: Vec<(String, u64, u64)> = by_pso.into_iter().map(|(k, (ns, c))| (k, ns, c)).collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));

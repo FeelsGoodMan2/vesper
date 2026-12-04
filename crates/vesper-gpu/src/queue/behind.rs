@@ -826,6 +826,10 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Per-queue-kind submission and list counts since the last frame-rate line
+/// (`0 = DIRECT, 1 = BUNDLE, 2 = COMPUTE, 3 = COPY`).
+static KIND_SUBS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static KIND_LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -840,18 +844,18 @@ const FORCED: usize = 9;
 const JOINED: usize = 10;
 
 /// How many submissions may be in the line when a submit call returns
-/// (`VESPER_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VESPER_SUBMIT_DEPTH`; 128: about two frames of the title's).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VESPER_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| number("VESPER_SUBMIT_DEPTH").unwrap_or(128).max(1))
 }
 
 /// How many presents may be in the line when a present call returns
-/// (`VESPER_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
-/// 0: both are).
+/// (`VESPER_SUBMIT_FRAMES`; 2: avoids title present stalls when submit runs
+/// behind; 1: the frame before is sent; 0: both are).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VESPER_SUBMIT_FRAMES").unwrap_or(1))
+    *MOST.get_or_init(|| number("VESPER_SUBMIT_FRAMES").unwrap_or(2))
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -956,6 +960,9 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    let kind = (super::queue(this).kind as usize).min(3);
+    KIND_SUBS[kind].fetch_add(1, Relaxed);
+    KIND_LISTS[kind].fetch_add(lists.len() as u64, Relaxed);
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
@@ -1077,12 +1084,15 @@ pub(super) fn present(
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let ks: [f64; 4] = std::array::from_fn(|i| KIND_SUBS[i].swap(0, Relaxed) as f64 / frames);
+    let kl: [f64; 4] = std::array::from_fn(|i| KIND_LISTS[i].swap(0, Relaxed) as f64 / frames);
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VESPER_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VESPER_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VESPER_JOIN_PARTS); \
+         queues/f (D/B/C/Cp): subs {:.1}/{:.1}/{:.1}/{:.1} lists {:.1}/{:.1}/{:.1}/{:.1}",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -1093,7 +1103,15 @@ pub(super) fn line(frames: f64) {
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
-        s[JOINED] / frames
+        s[JOINED] / frames,
+        ks[0],
+        ks[1],
+        ks[2],
+        ks[3],
+        kl[0],
+        kl[1],
+        kl[2],
+        kl[3]
     );
 }
 
