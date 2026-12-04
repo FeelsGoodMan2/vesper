@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=7">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=7">
-  <img src="docs/media/hero-dark.svg?v=7" alt="Vesper v0.9.3 - AMD Radeon DirectX 12 Compatibility Runtime for Windows x64">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=8">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=8">
+  <img src="docs/media/hero-dark.svg?v=8" alt="Vesper v0.9.3 - AMD Radeon DirectX 12 Compatibility Runtime for Windows x64">
 </picture>
 
 <div align="center">
@@ -32,8 +32,8 @@
 Read this before downloading or opening an issue:
 
 - **AMD Radeon port:** Vesper targets **AMD Radeon RDNA 2, RDNA 3, and RDNA 4 GPUs** (RX 6000, RX 7000, and RX 9000 series). The runtime relies on AMD hardware BVH ray-node intersection (`VESPER_HW_BVH=1`), Shader Model 6.6, and hardware Mesh Shaders. RDNA 1 (RX 5000 series, no hardware mesh shaders), NVIDIA, and Intel GPUs are not targeted right now.
-- **Native performance first (no upscaling focus yet):** All current work targets locked **native 1440p (`2560x1440`, `VESPER_RENDER_SCALE=1.0`, HW RT) at 30 FPS**. We do not care about upscaling (FSR / DLSS / XeSS) or frame generation yet, and upscaler PRs will wait until native 1440p performance is solid.
-- **Low-end builds are not supported right now:** Active testing targets higher-spec AMD systems with **16 GB+ VRAM**, **32 GB+ system RAM**, an **AVX2 CPU**, and **PCIe Resizable BAR / SAM enabled**. Lower-end builds, 8-12 GB VRAM cards, and Series S / low-RAM configs are unsupported at this stage.
+- **Native 1440p 30 FPS primary target + FSR 4.1:** Core renderer and benchmark tuning targets locked **native 1440p (`2560x1440`, `VESPER_RENDER_SCALE=1.0`, HW RT) at 30 FPS**. **FSR 4.1** upscaling is now supported (default on the **4K (FSR Quality)** preset and selectable in the launcher's Graphics tab); frame generation stays deferred until native 1440p 30 FPS is locked.
+- **High-spec AMD systems targeted:** Active testing targets **16 GB+ VRAM**, **32 GB+ system RAM**, an **AVX2 CPU**, and **PCIe Resizable BAR / SAM enabled**. Series S and low-end configs are not officially supported, though `VesperLauncher.exe` automatically clamps VRAM/RAM budgets when `< 14 GB` VRAM or `< 24 GB` RAM is detected to prevent out-of-memory crashes.
 
 | Requirement | Current Target |
 |---|---|
@@ -46,13 +46,21 @@ Read this before downloading or opening an issue:
 
 ## What's New in `v0.9.3`
 
-- **Smoother frame pacing, +20.8% 1% lows, +27.6% 0.1% lows & 47.7% fewer severe hitches:** On identical same-harness 4-scene Native 1440p HW RT runs, composite average rose from `19.11` to **`20.53 FPS`** (`+7.4%`, Open Streaming Pass **`27.86 FPS` / `30.14 FPS` median**), 1% lows jumped from `7.51` to **`9.07 FPS`** (`p99 133.2 -> 110.2 ms`), 0.1% lows jumped from `5.84` to **`7.45 FPS`**, worst spikes dropped from `196.8` to **`141.0 ms`** (`-28.4%`), >=100 ms hitches fell from `149` to **`78`**, and boot-to-gameplay dropped from `47.5 s` to **`35.6 s`** (`-25.0%`).
-- **Flat long-session RAM & 2.24-2.27 GB less Shared GPU spillover (`VSP-19` resolved):** Canonicalized descriptor shape hashing shrunk `VIEWS.shapes` **`16.7x` in 3 minutes** (`293 -> 18.9 MB`) and **`28.7x` across an 8.8-minute 3-loop soak** (`880 -> 28.6 MB`), while off-thread `vesper-sweep` dynamic descriptor slot unpinning + bounded diagnostic maps cut peak private commit by **`-3.14 to -3.18 GB`** (`35.6 -> 32.5 GB`), cut Shared GPU RAM by **`-2.24 to -2.27 GB`** (`9.43 -> 7.19 GB`), raised minimum free physical RAM **`4.8x`** (`445 -> 2,132 MB`), and eliminated `no_pages` events with zero GPU/RTGI regression.
-- **RDNA 4 shader compiler `v15` (`VESPER_SHADER_OPT=3071`) & GPU pipeline wins:** Deferred per-lane `SLOT_FAULTS` to shader epilogue, widened bounded-bit tracking, added critical-edge-safe CFG simplification, enabled selective non-BVH wide loads (`opt=3071`), unified the `1,984 MiB` Reserved BVH arena with WDDM `HIGH` residency priority, vectorized single-group `indirect_clamp` with 4-way ping-pong args, and removed release budget atomics/drains — cutting Active GPU frame time by `~2 ms`.
-- **Zero-stall CPU submission (`VESPER_SUBMIT_FRAMES=2`, `VESPER_SUBMIT_DEPTH=128`):** Eliminated `wait_present` stalls (`17.1 -> 0.0 ms`), added range-coalesced `gather_ask_ranges`, direct read-only carded uploads from title memory, zero-syscall write-watch bounds, lock-free `Card::before`, precomputed `ListFront` + pooled state preludes, and cross-queue fence satisfaction — cutting average CPU frame prep from `31.28 ms` to **`26.37 ms`** (`-15.7%`).
-- **Visual correctness & texture streaming fixes:** Fixed TV-static/flickering placed textures (`VESPER_PLACED_SOURCE_GUARD=1` default-ON + `detiled_print` capture), unripe-block texture pool tracking (`TINY_4K` pooling + immediate unmapped eviction), GPU-written shadow eviction guard (preserving RTGI under memory pressure), and SRV cast / barrier sync fixes (`60/60 Visual QA PASS`, `0` defects).
-- **Updated `VesperLauncher.exe` (`v0.9.3`):** Syncs all 3 presets (**4K FSR Quality**, **1440p Native**, **1080p Native**) to `v0.9.3` defaults (`VESPER_SHADER_OPT=3071`, `VESPER_SUBMIT_FRAMES=2/128`, `VESPER_MEMORY_CARD_MB=2048`), enables `VESPER_MESH_LAUNCH=1` on AMD RDNA 4 (`RX 9000`) while keeping RDNA 3 (`RX 7000`) safe at `0`, caps `vesper warm` jobs at `8`, fixes the Graphics tab shader-opt mask input (`0-4095`), and automatically migrates saved `3007` overrides to `3071`.
+### Performance
+- **Higher FPS, smoother frame pacing, and nearly half as many severe hitches:** On identical 4-scene Native 1440p HW RT runs (`v0.9.2` vs `v0.9.3`), composite average rose from `19.11` to **`20.53 FPS`** (`+7.4%`, Open Streaming Pass **`27.86 FPS`**), 1% lows jumped from `7.51` to **`9.07 FPS`** (`+20.8%`), 0.1% lows jumped from `5.84` to **`7.45 FPS`** (`+27.6%`), worst spikes dropped from `196.8` to **`141.0 ms`** (`-28.4%`), >=100 ms hitches fell from `149` to **`78`** (`-47.7%`), and boot-to-gameplay dropped from `47.5 s` to **`35.6 s`** (`-25.0%`).
+- **Faster RDNA 4 shader compiler (`v15`, `VESPER_SHADER_OPT=3071`) & GPU pipeline:** Deferred shader fault tracking to epilogues, added safe CFG simplification and selective non-BVH wide loads, moved the BVH arena into a unified `1,984 MiB` high-residency allocation, vectorized indirect clamping, and removed release budget drains to cut Active GPU frame time by `~2 ms`.
+- **Faster CPU submission (`VESPER_SUBMIT_FRAMES=2`, `VESPER_SUBMIT_DEPTH=128`):** Eliminated present wait stalls (`17.1 -> 0.0 ms`), switched read-only buffer uploads to read straight from title memory, reduced write-watch overhead, and pooled command-list preludes to cut average CPU frame prep from `31.28 ms` to **`26.37 ms`** (`-15.7%`).
+
+### FSR 4.1 & Launcher (`VesperLauncher.exe`)
+- **FSR 4.1 upscaling support:** Added **FSR 4.1** upscaling controls (`Off`, `Quality`, `Balanced`, `Performance`) in the Graphics tab, and updated the **4K (FSR Quality) · HW RT** preset to render internally at 1440p with full `v0.9.3` tuning and upscale to 4K via FSR 4.1 Quality.
+- **Synced presets & hardware tuning:** Updated all 3 presets (**4K FSR Quality**, **1440p Native**, **1080p Native**) to `v0.9.3` defaults (`VESPER_SHADER_OPT=3071`, `VESPER_SUBMIT_FRAMES=2/128`, `VESPER_MEMORY_CARD_MB=2048`), enabled `VESPER_MESH_LAUNCH=1` on AMD RDNA 4 (`RX 9000`) while keeping RDNA 3 (`RX 7000`) safely at `0`, and capped cache warmup jobs at `8`.
 - **One-time shader cache rebuild (`v15`):** Upgrading from `v0.9.2` bumps the shader translator to `v15` (`opt=3071`); `VesperLauncher.exe` will prompt you to run **Step 2: Build Cache** once after updating.
+
+### Bug Fixes & Stability
+- **Long-session RAM & Shared GPU memory leaks fixed (`VSP-19`):** Deduplicated descriptor shape tables (`28.7x` smaller across an 8.8-minute 3-loop soak: `880 -> 28.6 MB`) and added background unpinning for idle dynamic descriptors, cutting peak private commit by **`-3.14 GB`** (`35.6 -> 32.5 GB`), Shared GPU RAM by **`-2.24 GB`** (`9.43 -> 7.19 GB`), raising minimum free physical RAM **`4.8x`** (`445 -> 2,132 MB`), and eliminating `no_pages` events.
+- **In-game UI scaling fixed at 1440p and 1080p:** Pause, Settings, HUD, and Map now lay out cleanly at native proportions on non-4K outputs without clipping or overlapping panes.
+- **Automatic VRAM/RAM clamping on lower-memory GPUs:** `VesperLauncher.exe` now detects `< 14 GB` VRAM or `< 24 GB` system RAM and automatically clamps memory budgets and submit depth to prevent out-of-memory crashes (`16 GB+` VRAM / `32 GB+` RAM stays unchanged).
+- **Texture flicker, RTGI shadow, and launcher fixes:** Fixed TV-static/flickering placed textures (`VESPER_PLACED_SOURCE_GUARD=1` default-ON), guarded GPU-written shadows against premature eviction (preserving RTGI lighting under memory pressure), fixed texture pool eviction and barrier sync (`60/60 Visual QA PASS`), fixed the Graphics tab shader-opt mask input (`0-4095`), and automatically migrated saved `3007` overrides to `3071`.
 
 ---
 
@@ -62,7 +70,7 @@ Read this before downloading or opening an issue:
    ```powershell
    Get-FileHash .\Vesper-v0.9.3-win64.zip -Algorithm SHA256
    ```
-   *(Already on `v0.9.0`–`v0.9.2`? Open **Updates -> Check for Updates -> Download & Apply Update** inside `VesperLauncher.exe`.)*
+   *(Already on `v0.9.0`-`v0.9.2`? Open **Updates -> Check for Updates -> Download & Apply Update** inside `VesperLauncher.exe`.)*
 2. Extract the ZIP anywhere **outside** a git repository (for example, `D:\Vesper\`).
 3. Run **`VesperLauncher.exe`**. It manages its own portable `vesper\` directory (`cache\`, `data\`, `telemetry\`, `launcher.json`) alongside `vesper.exe` and DirectX 12 Agility SDK `1.614.1`.
 4. Point **Paths** at your own lawful title directory, clear any red items in **Step 1: System Prechecks**, finish **Step 2: Build Cache**, and launch **Play** or **Benchmark**.
@@ -176,9 +184,9 @@ cargo +1.98.1-x86_64-pc-windows-msvc test --workspace --locked
 
 | Preset | Target & Resolution | Ray Tracing | Notes |
 |---|---|---|---|
-| **4K (FSR Quality) · HW RT** | Series X · `2560x1440 -> 3840x2160` (`0.6667x`) | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Uses full `v0.9.3` 1440p tuning internally with FSR Quality 4K output |
-| **1440p Native · HW RT** | Series X · `2560x1440`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | **Primary target** for benchmarking and tuning |
-| **1080p Native · HW RT** | Series X · `1920x1080`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Lower pixel-load Series X profile (auto-scales VRAM/RAM budgets on 8-12 GB GPUs) |
+| **4K (FSR Quality) · HW RT** | Series X · `2560x1440 -> 3840x2160` (`0.6667x`) | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Uses full `v0.9.3` 1440p tuning internally with FSR 4.1 Quality 4K output |
+| **1440p Native · HW RT** | Series X · `2560x1440`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | **Primary target** for benchmarking and tuning (FSR 4.1 optional in Graphics) |
+| **1080p Native · HW RT** | Series X · `1920x1080`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | Lower pixel-load Series X profile (launcher auto-clamps VRAM/RAM budgets on `< 14 GB` GPUs) |
 
 *Ray tracing and telemetry logging can be toggled directly in the launcher (`Graphics` and `Telemetry` tabs). On AMD RDNA 4 (`RX 9000`) and RDNA 2 GPUs, `VESPER_MESH_LAUNCH=1` is enabled automatically; RDNA 3 (`RX 7000`) stays on the safe `VESPER_MESH_LAUNCH=0` path.*
 
@@ -187,7 +195,7 @@ cargo +1.98.1-x86_64-pc-windows-msvc test --workspace --locked
 
 All switches below are checked against Rust sources by `cargo test -p xtask`:
 
-- **Display, HUD & Loading:** `VESPER_PRESET=rx9070xt`, `VESPER_RENDER_SCALE=1.0`, `VESPER_OUTPUT=2560x1440` (`3840x2160` / `1920x1080`), `VESPER_FSR_4K`, `VESPER_BORDERLESS=1`, `VESPER_PANEL=1`, `VESPER_KBM_PC=1`, `VESPER_METER_OCCLUDED=1`, `VESPER_SKIP_INTRO=1`, `VESPER_LOADING_SCREEN=1` (set `0` for stock loading screen), `VESPER_STREAM_DIAG`
+- **Display, HUD & Loading:** `VESPER_PRESET=rx9070xt`, `VESPER_RENDER_SCALE=1.0`, `VESPER_OUTPUT=2560x1440` (`3840x2160` / `1920x1080`), `VESPER_FSR`, `VESPER_FSR_4K`, `VESPER_BORDERLESS=1`, `VESPER_PANEL=1`, `VESPER_KBM_PC=1`, `VESPER_METER_OCCLUDED=1`, `VESPER_SKIP_INTRO=1`, `VESPER_LOADING_SCREEN=1` (set `0` for stock loading screen), `VESPER_STREAM_DIAG`
 - **Ray Tracing & Ambient:** `VESPER_HW_BVH`, `VESPER_BVH_BUILDER`, `VESPER_BVH_NO_HIT`, `VESPER_BVH_INPUT_SKIP=0`, `VESPER_BVH_MAX_MB=1792`, `VESPER_AMBIENT`, `VESPER_AMBIENT_AIR`, `VESPER_AMBIENT_REFLECT`, `VESPER_AMBIENT_FLOOR`, `VESPER_HDR_SCRUB=1`
 - **Command Lists, Barriers & Indirects:** `VESPER_MESH_LAUNCH=1` (`0` on RDNA 3), `VESPER_ENHANCED_CLAMP=1`, `VESPER_COALESCE_BARRIERS=1`, `VESPER_DISPATCH_RUNS=1`, `VESPER_INDIRECT_MERGE=0`, `VESPER_INDIRECT_BATCH=2`, `VESPER_INDIRECT_WINDOW=1`, `VESPER_PARALLEL_LISTS=1`, `VESPER_THIN_BAKE=1`, `VESPER_TABLE_BATCH=1`, `VESPER_LIST_THREADS=8`, `VESPER_LANE_CORE=0`, `VESPER_MERGE_LISTS=192`, `VESPER_LIST_POOL_MAX=384`, `VESPER_SUBMIT_FRAMES=2`, `VESPER_SUBMIT_DEPTH=128`, `VESPER_COPY_QUEUE=0`, `VESPER_JOIN_PARTS=16`, `VESPER_DSTORAGE_IO=direct`, `VESPER_DSTORAGE_THREADS`
 - **Memory, ReBAR & Renderer Porting:** `VESPER_REBAR_STAGING=1`, `VESPER_REBAR_WINDOW_MB=0`, `VESPER_REBAR_UPLOAD=0`, `VESPER_INPLACE=0`, `VESPER_PORT_EXPAND=1`, `VESPER_INPLACE_HOT=1`, `VESPER_INPLACE_HOT_MB=512`, `VESPER_PORT_CONSTANTS=1`, `VESPER_PORT_DESCRIPTORS=1`, `VESPER_PORT_CBV=1`, `VESPER_PORT_JOURNAL=1`, `VESPER_PORT_RT=1`, `VESPER_PORT_GUARD=1`, `VESPER_GPU_ONLY_COPYBACK=2`, `VESPER_MAP_THREADS=1`, `VESPER_GPU_DETILE=1`, `VESPER_PARTIAL_DETILE=1`, `VESPER_PLACED_SOURCE_GUARD=1`, `VESPER_TEXBACK_FREE=1`, `VESPER_SECTION_MB`, `VESPER_SEND_OWN`, `VESPER_SEND_OWN_SLAB_MB`

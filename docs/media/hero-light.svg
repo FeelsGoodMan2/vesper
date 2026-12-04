@@ -47,7 +47,7 @@
     <text x="336" y="3" text-anchor="middle" fill="#232833">Target: Native 1440p · 30 FPS</text>
 
     <rect x="462" y="-14" width="244" height="26" rx="13" fill="#ECEFF4" stroke="#D2D7E2"/>
-    <text x="584" y="3" text-anchor="middle" fill="#4B5262">No Upscaling Yet · High-Spec Only</text>
+    <text x="584" y="3" text-anchor="middle" fill="#4B5262">FSR 4.1 Supported · High-Spec</text>
 
     <rect x="718" y="-14" width="84" height="26" rx="13" fill="#E9F9F1" stroke="#A6E3C6"/>
     <text x="760" y="3" text-anchor="middle" fill="#1A8A56">GPL-3.0</text>

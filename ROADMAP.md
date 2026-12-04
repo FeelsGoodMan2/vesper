@@ -4,8 +4,8 @@
 >
 > **Scope Policy:**
 > - **AMD Radeon port first:** Current development and testing target AMD Radeon RX 6000, RX 7000, and RX 9000 series GPUs (RDNA 2+, 16 GB+ VRAM, 32 GB+ RAM).
-> - **Native performance only:** No upscaling (FSR / DLSS / XeSS) or frame-generation tuning PRs are accepted until native 1440p 30 FPS is reached.
-> - **No low-end builds right now:** Low-spec systems, 8-12 GB VRAM cards, RDNA 1 (RX 5000), and Series S / low-RAM configs are not supported at this stage.
+> - **Native 1440p primary target (FSR 4.1 supported):** Core optimization PRs target locked native 1440p 30 FPS first. FSR 4.1 upscaling is now supported in the runtime and launcher, while frame generation waits until native 1440p 30 FPS is reached.
+> - **High-spec AMD builds targeted:** Series S / low-end tuning and RDNA 1 (RX 5000) are not officially supported at this stage (`VesperLauncher.exe` includes automatic VRAM/RAM budget clamping as a crash-prevention safeguard on `< 14 GB` VRAM / `< 24 GB` RAM systems).
 
 ---
 
@@ -40,7 +40,7 @@
 |---|---|
 | **VSP-21 · AMD Radeon testing** ([#14](https://github.com/monte-alt/vesper/issues/14)) | Collect a warmed Series X native 1440p HW RT baseline on an AMD Radeon RX 6000/7000/9000 GPU (16 GB+ VRAM). Compare one setting at a time on the same route. Record p50, p99, frames over 100 ms, and any visual errors. |
 | **VSP-17 · Convolution audio** ([claim #21](https://github.com/monte-alt/vesper/issues/21), [PR #23](https://github.com/monte-alt/vesper/pull/23)) | Claimed. Verify a previously silent caller on the same scene before and after the patch. Scope is `crates/vesper-hle/src/modules/dsp.rs`. |
-| **VSP-19 · Descriptor memory growth** ([claim #24](https://github.com/monte-alt/vesper/issues/24), [PR #25](https://github.com/monte-alt/vesper/pull/25)) | **Resolved in `v0.9.3`:** Canonicalized placed-view shape hashing (`16.7x`–`28.7x` smaller `VIEWS.shapes`, `880 MB -> 28.6 MB` over 8.8 min) and off-thread `vesper-sweep` dynamic descriptor slot unpinning (`-2.27 GB` Shared GPU RAM). |
+| **VSP-19 · Descriptor memory growth** ([claim #24](https://github.com/monte-alt/vesper/issues/24), [PR #25](https://github.com/monte-alt/vesper/pull/25)) | **Resolved in `v0.9.3`:** Canonicalized placed-view shape hashing (`16.7x`-`28.7x` smaller `VIEWS.shapes`, `880 MB -> 28.6 MB` over 8.8 min) and off-thread `vesper-sweep` dynamic descriptor slot unpinning (`-2.27 GB` Shared GPU RAM). |
 
 ### Deferred / Out of Scope Right Now
 
@@ -55,4 +55,4 @@
 
 - **Landed on `main` (`v0.5.0` -> `v0.9.3`):** Enhanced barrier summarization & coalescing, `SEND_OWN` pre-warmed `128 MiB` slab (`04e1a70`), `xmem` contiguous page coalescing (`52bda3b`), O(log N) port alias map & zero-alloc `memory_ready` (`94799de`), release DRED `light`/faults (`45635f9`), BVH/VRAM deadlock fixes & O(1) `CleanCache` (`710a73f`), isolated AMD shader disk cache (`5aea462`), memory-pressure idle snapshot & dirty-mip / sparse shadow fixes (`v0.9.1`), **`VSP-03` lazy section splitting ([PR #17](https://github.com/monte-alt/vesper/pull/17))**, loading-screen stall fix & Streaming Feed HUD (`9b53a5e`), the **`v0.9.2` RAM/CPU/GPU optimization pass (`4549a57`)**, and the **`v0.9.3` stability, shader-compiler `v15` (`opt=3071`), `VESPER_SUBMIT_FRAMES=2`, unified Reserved BVH arena, and descriptor/RAM soak pass (`ab7a4f0`, `+20.8%` 1% lows, `+27.6%` 0.1% lows, `-47.7%` >=100 ms hitches, `-3.14 GB` peak private commit, `-2.24 GB` shared GPU RAM, `28.7x` smaller descriptor shape table)**.
 - **Moved to Maintainer Active Queue:** Copy-skip hardening (`shadow.rs`, `host.rs`, `watch.rs`) and `list::thin` CPU submit path (`list/thin.rs`).
-- **Deferred:** Spatial upscaling (`VESPER_FSR_4K`) and frame generation are deferred until native 1440p 30 FPS is achieved.
+- **Deferred:** Frame generation is deferred until native 1440p 30 FPS is achieved (FSR 4.1 upscaling landed in `v0.9.3`).
