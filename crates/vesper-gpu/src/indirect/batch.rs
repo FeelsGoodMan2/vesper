@@ -62,28 +62,108 @@ uint load(uint source, uint at) {
     if (source == 6) return src6.Load(at);
     return src7.Load(at);
 }
+#if !CHECK_BUDGET
+uint3 load3(uint source, uint at) {
+    if (source == 0) return src0.Load3(at);
+    if (source == 1) return src1.Load3(at);
+    if (source == 2) return src2.Load3(at);
+    if (source == 3) return src3.Load3(at);
+    if (source == 4) return src4.Load3(at);
+    if (source == 5) return src5.Load3(at);
+    if (source == 6) return src6.Load3(at);
+    return src7.Load3(at);
+}
+uint4 load4(uint source, uint at) {
+    if (source == 0) return src0.Load4(at);
+    if (source == 1) return src1.Load4(at);
+    if (source == 2) return src2.Load4(at);
+    if (source == 3) return src3.Load4(at);
+    if (source == 4) return src4.Load4(at);
+    if (source == 5) return src5.Load4(at);
+    if (source == 6) return src6.Load4(at);
+    return src7.Load4(at);
+}
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
-    bool active = id.x < count;
 #if !CHECK_BUDGET
-    if (!active) {
-        return;
+    for (uint idx = id.x; idx < count; idx += 64) {
+        uint4 job = jobs.Load4(16 + idx * 16);
+        uint source = job.x & 7;
+        uint kind = (job.x >> 4) & 15;
+        uint words = min((job.x >> 8) & 15, 5);
+        uint record[5] = {0, 0, 0, 0, 0};
+        if (words == 3) {
+            uint3 v = load3(source, job.y);
+            record[0] = v.x;
+            record[1] = v.y;
+            record[2] = v.z;
+        } else if (words >= 4) {
+            uint4 v = load4(source, job.y);
+            record[0] = v.x;
+            record[1] = v.y;
+            record[2] = v.z;
+            record[3] = v.w;
+            if (words == 5) {
+                record[4] = load(source, job.y + 16);
+            }
+        } else {
+            for (uint w = 0; w < words; w++) {
+                record[w] = load(source, job.y + w * 4);
+            }
+        }
+        if (kind <= 1) {
+            if (record[0] >= 1u << 23) {
+                record[0] = 0;
+                record[1] = 0;
+            }
+            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+        } else if (kind == 2) {
+            uint3 g = uint3(record[0], record[1], record[2]);
+            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+                g = uint3(0, 0, 0);
+            }
+            record[0] = g.x;
+            record[1] = g.y;
+            record[2] = g.z;
+        } else {
+            if (record[0] > 65535u) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
+            record[1] = min(record[1], 1u);
+            record[2] = min(record[2], 1u);
+        }
+        if (words == 3) {
+            dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
+        } else if (words >= 4) {
+            dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+            if (words == 5) {
+                dst_args.Store(job.z + 16, record[4]);
+            }
+        } else {
+            for (uint s = 0; s < words; s++) {
+                dst_args.Store(job.z + s * 4, record[s]);
+            }
+        }
     }
-#endif
+    return;
+#else
+    bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
-#if CHECK_BUDGET
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
-#endif
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -122,7 +202,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         cost *= job.x >> 16;
     }
-#if CHECK_BUDGET
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && kind > 2) {
@@ -190,10 +269,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
-#endif
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
+#endif
 }
 "#;
 
@@ -313,7 +392,8 @@ pub(super) fn record_with(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        let groups = if super::budget_enabled() { JOBS.div_ceil(64) } else { 1 };
+        l.Dispatch(groups, 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         cmd.post_clamp_barrier(dst);
@@ -337,11 +417,12 @@ pub(super) fn record_with_sources(
     list.time_tag("indirect_clamp");
     if super::enhanced_clamp_list(list).is_some() {
         let budget_res = super::budget_enabled().then(|| list.budget_resource()).flatten();
+        let gpu_dirty = list.list.gpu_dirty();
         let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
             std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
         let mut len = 0usize;
         for &res in source_resources {
-            if super::uav_capable(res) {
+            if gpu_dirty && super::uav_capable(res) {
                 src_barriers[len] = super::enhanced_buffer_barrier(
                     res,
                     D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
@@ -397,12 +478,14 @@ pub(super) fn record_with_sources(
             l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-            list.list.Dispatch(JOBS.div_ceil(64), 1, 1);
-            list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [JOBS.div_ceil(64), 1, 1], &[]);
+            let groups = if super::budget_enabled() { JOBS.div_ceil(64) } else { 1 };
+            list.list.Dispatch(groups, 1, 1);
+            list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [groups, 1, 1], &[]);
             list.list.enhanced_buffers(&post_buf);
         }
         return;
     }
+    let groups = if super::budget_enabled() { JOBS.div_ceil(64) } else { 1 };
     record_with(c, super::CmdList::Rec(&list.list), (dst, before), budget, sources, jobs);
-    list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [JOBS.div_ceil(64), 1, 1], &[]);
+    list.ran_dispatch(windows::core::Interface::as_raw(&c.pso) as usize, "[vesper batch clamp]", [groups, 1, 1], &[]);
 }

@@ -1645,9 +1645,32 @@ mod tests {
     }
 }
 
-/// The batches of clamped records in one scratch buffer
-/// ([`HostList::batch_place`]).
-const BATCHES: u32 = 32;
+/// 4-way ping-pong indirect-batch scratch buffers (`4 * 8 = 32` batches per
+/// 256 KiB group, identical VRAM to a single 32-batch buffer). Round-robining
+/// across 4 buffers lets batches 0..3 start in `COMMON` with zero
+/// `EXECUTE_INDIRECT -> COMPUTE_SHADING` serialization barrier between them.
+const BATCH_PING_PONG: u32 = 4;
+const BATCHES_PER_BUF: u32 = 8;
+
+#[inline]
+fn batch_place_index(idx: u32) -> (usize, u32) {
+    let slot_in_round = idx % BATCH_PING_PONG;
+    let round = idx / BATCH_PING_PONG;
+    let group = round / BATCHES_PER_BUF;
+    let slice = round % BATCHES_PER_BUF;
+    ((group * BATCH_PING_PONG + slot_in_round) as usize, slice)
+}
+
+#[inline]
+fn batches_used_count(total: u32) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let per_group = BATCH_PING_PONG * BATCHES_PER_BUF;
+    let full_groups = (total - 1) / per_group;
+    let rem = total - full_groups * per_group;
+    (full_groups * BATCH_PING_PONG + rem.min(BATCH_PING_PONG)) as usize
+}
 
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
@@ -9440,17 +9463,21 @@ impl HostList {
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+        let (buffer, slice) = batch_place_index(args.1);
+        let size = u64::from(BATCHES_PER_BUF * JOBS * SLOT);
+        while args.0.len() <= buffer {
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        let state = if slice == 0 {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        };
+        Some((args.0[buffer].clone(), slice * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -9459,7 +9486,8 @@ impl HostList {
     /// (synchronized with `D3D12_BUFFER_BARRIER`s), so no legacy transition is emitted.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let total = std::mem::take(&mut args.1);
+        let used = batches_used_count(total).min(args.0.len());
         if crate::indirect::enhanced_clamp_list(self).is_some() {
             return;
         }
@@ -14321,6 +14349,32 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             D3D12_RESIDENCY_PRIORITY_LOW,
         );
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn batch_ping_pong_indexing_and_used_count() {
+        // Batches 0..4 land on 4 distinct buffers at slice 0 (COMMON, zero stall).
+        for idx in 0..4u32 {
+            assert_eq!(super::batch_place_index(idx), (idx as usize, 0));
+        }
+        // Batch 4 wraps back to buffer 0, slice 1.
+        assert_eq!(super::batch_place_index(4), (0, 1));
+        assert_eq!(super::batch_place_index(31), (3, 7));
+        // Batch 32 opens group 1 (buffers 4..8), slice 0 (COMMON).
+        assert_eq!(super::batch_place_index(32), (4, 0));
+        assert_eq!(super::batch_place_index(35), (7, 0));
+        assert_eq!(super::batch_place_index(36), (4, 1));
+
+        assert_eq!(super::batches_used_count(0), 0);
+        assert_eq!(super::batches_used_count(1), 1);
+        assert_eq!(super::batches_used_count(2), 2);
+        assert_eq!(super::batches_used_count(3), 3);
+        assert_eq!(super::batches_used_count(4), 4);
+        assert_eq!(super::batches_used_count(5), 4);
+        assert_eq!(super::batches_used_count(31), 4);
+        assert_eq!(super::batches_used_count(32), 4);
+        assert_eq!(super::batches_used_count(33), 5);
+        assert_eq!(super::batches_used_count(36), 8);
     }
 }
 

@@ -517,43 +517,92 @@ struct Batch {
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
+/// Each `vesper-list` worker keeps a thread-local MRU ring first so parallel
+/// workers do not thrash each other's active argument buffers or contend on
+/// the global fallback mutex.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
+thread_local! {
+    static LOCAL_ARGUMENT_COPIES: std::cell::RefCell<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Recent argument-buffer copies for `first`, preferring this thread's MRU
+/// ring and filling any remaining slots from [`ARGUMENT_COPIES`].
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource, bool)> {
     let first_id = first.id();
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::with_capacity(crate::indirect::batch::SOURCES);
-    let mut first_at_front = false;
-    let mut any_dead = false;
-    let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
-    let mut keep_len = 0usize;
-    for (idx, weak) in copies.iter().enumerate() {
-        match weak.upgrade() {
-            Some(s) => {
-                let id = s.id();
-                if id == first_id {
-                    if idx == 0 {
-                        first_at_front = true;
+    LOCAL_ARGUMENT_COPIES.with(|cell| {
+        let mut copies = cell.borrow_mut();
+        let mut first_at_front = false;
+        let mut any_dead = false;
+        let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
+        let mut keep_len = 0usize;
+        for (idx, weak) in copies.iter().enumerate() {
+            match weak.upgrade() {
+                Some(s) => {
+                    let id = s.id();
+                    if id == first_id {
+                        if idx == 0 {
+                            first_at_front = true;
+                        }
+                    } else {
+                        if keep_len + 1 < crate::indirect::batch::SOURCES {
+                            keep_indices[keep_len] = idx;
+                            keep_len += 1;
+                        }
+                        out.push((id, s.buffer.clone(), s.uav_capable()));
                     }
-                } else {
-                    if keep_len + 1 < crate::indirect::batch::SOURCES {
-                        keep_indices[keep_len] = idx;
-                        keep_len += 1;
-                    }
-                    out.push((id, s.buffer.clone(), s.uav_capable()));
                 }
+                None => any_dead = true,
             }
-            None => any_dead = true,
         }
-    }
-    if !first_at_front || any_dead {
-        let mut next = Vec::with_capacity(keep_len + 1);
-        next.push(std::sync::Arc::downgrade(first));
-        for &idx in &keep_indices[..keep_len] {
-            next.push(copies[idx].clone());
+        if !first_at_front || any_dead {
+            let mut next = Vec::with_capacity(keep_len + 1);
+            next.push(std::sync::Arc::downgrade(first));
+            for &idx in &keep_indices[..keep_len] {
+                next.push(copies[idx].clone());
+            }
+            *copies = next;
         }
-        *copies = next;
+    });
+    if out.len() + 1 < crate::indirect::batch::SOURCES {
+        let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_at_front = false;
+        let mut any_dead = false;
+        let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
+        let mut keep_len = 0usize;
+        for (idx, weak) in copies.iter().enumerate() {
+            match weak.upgrade() {
+                Some(s) => {
+                    let id = s.id();
+                    if id == first_id {
+                        if idx == 0 {
+                            first_at_front = true;
+                        }
+                    } else {
+                        if keep_len + 1 < crate::indirect::batch::SOURCES {
+                            keep_indices[keep_len] = idx;
+                            keep_len += 1;
+                        }
+                        if out.len() + 1 < crate::indirect::batch::SOURCES
+                            && !out.iter().any(|r| r.0 == id)
+                        {
+                            out.push((id, s.buffer.clone(), s.uav_capable()));
+                        }
+                    }
+                }
+                None => any_dead = true,
+            }
+        }
+        if !first_at_front || any_dead {
+            let mut next = Vec::with_capacity(keep_len + 1);
+            next.push(std::sync::Arc::downgrade(first));
+            for &idx in &keep_indices[..keep_len] {
+                next.push(copies[idx].clone());
+            }
+            *copies = next;
+        }
     }
     out
 }
@@ -5516,7 +5565,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.buffers_written();
         }
         if let Some(p) = p {
             if p.stages.iter().any(|s| s.shader.is_exposure)
@@ -5729,7 +5778,7 @@ impl State {
             self.dispatch_runs_close();
             if p.stages.iter().any(|stage| stage.translated().stores) {
                 self.window = None;
-                self.batch = None;
+                self.buffers_written();
             }
             args.refresh(list, arguments, len);
             if !self.prepare_with(list, p, false, true) {
@@ -5811,6 +5860,7 @@ impl State {
                 self.window = None;
             }
             let dispatch_run = if !alone
+                && batches() < 2
                 && kind == DISPATCH
                 && max == 1
                 && count.is_none()

@@ -1364,7 +1364,6 @@ extern "system" fn copy_texture_region(
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
-        with_state(this, |_, s| s.dispatch_runs_close());
         // SAFETY: the title passes both locations (null is tolerated).
         let (Some(list), Some(&dst), Some(&src)) =
             (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1690,7 +1689,6 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
-        with_state(this, |_, s| s.dispatch_runs_close());
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -2022,10 +2020,19 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 };
             }
         }
-        with_state(this, |_, state| {
-            state.synced();
-            state.dispatch_runs_close();
-        });
+        let affects_buffers = !matches!(
+            plan,
+            SyncPlan::Barrier {
+                desc,
+                covers_all_uavs: false,
+            } if (desc.sync_after & !(0x20 | 0x40)) == 0
+        );
+        if affects_buffers {
+            with_state(this, |_, state| {
+                state.synced();
+                state.dispatch_runs_close();
+            });
+        }
         if let Some(list) = host_list(this) {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
@@ -3675,10 +3682,12 @@ pub(crate) fn apply_barrier_summary_with_extras(
                 crate::host::rec::GROUP_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            with_state(this, |_, state| {
-                state.synced();
-                state.dispatch_runs_close();
-            });
+            if summary.needs_sync() || !buf_barriers.is_empty() {
+                with_state(this, |_, state| {
+                    state.synced();
+                    state.dispatch_runs_close();
+                });
+            }
             let mut needs_legacy_fallback = false;
             if !tex_transitions.is_empty() {
                 if tex_transitions.iter().any(|&(_, st)| st == TEX_UAV_BARRIER) {
